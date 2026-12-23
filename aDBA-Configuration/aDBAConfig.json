@@ -1,0 +1,20 @@
+{
+    "BossMode": "N",
+    "TargetServer": [
+        "HOST\\INSTANCE"
+    ],
+    "DBMailAccountName": "aDBA-MailAccount",
+    "DBMailProfileName": "aDBA-MailProfile",
+    "AgentOperatorName": "aDBA-MailOperator",
+    "MailServer": "smtp.example.com",
+    "AgentOperatorEmail": "dba-team@example.com",
+    "ServerEmailAddress": "adba@example.com",
+    "ServerEnvironment": "Development",
+    "MessageAlerts": [823, 824, 825],
+    "SeverityAlerts": [17, 18, 19, 20, 21, 22, 23, 24, 25],
+    "InstallSQLWatch": true,
+    "InstallMaintenanceSolution": true,
+    "ScheduleMaintenanceSolutionJobs": true,
+    "MaintenanceSolutionJobSchedule": "WeeklyFull",
+    "MaintenanceJobPrefix": "aDBA - "
+}

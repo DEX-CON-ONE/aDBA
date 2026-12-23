@@ -1,0 +1,33 @@
+aDBA-Assessment/logs/*.log
+aDBA-Assessment/reports/*.md
+aDBA-Assessment/specs/*.json
+*.zip
+*.user
+*.suo
+*.cache
+**/node_modules/
+**/.venv/
+**/__pycache__/
+
+# aDBA notification-fabric LOCAL secret store — NEVER commit a real one (ADR-010).
+# Only the *.example.json template is tracked.
+notify.secrets.json
+**/notify.secrets.json
+scripts/notify.secrets.json
+# Central server: the key of every reporting server.
+rollup.keys.json
+rollup.keys.json.tmp
+
+# Accounts for the approvals page (scripts/Set-aDBAApprover.ps1) — NEVER commit.
+approvers.json
+
+# Throwaway credentials written by the browser-test job
+.browser-test/
+
+# SSDT / SQL project build artifacts
+sql/**/bin/
+sql/**/obj/
+*.dacpac
+*.dbmdl
+*.jfm
+out/

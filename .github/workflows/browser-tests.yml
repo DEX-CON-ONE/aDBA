@@ -1,0 +1,93 @@
+name: Browser tests
+
+# Drives the real approval endpoint (scripts/Start-aDBAApprovalEndpoint.ps1) in a browser
+# against a disposable SQL Server container.
+#
+# SECURITY: this must stay on GitHub-hosted runners. In a public repository anyone can open a
+# pull request that changes this file, so a self-hosted runner would run a stranger's code
+# on the machine that hosts it. The credentials below are made up for each run and guard
+# nothing; no repository secret is used.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  browser-tests:
+    name: Approval portal browser tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUN_DIR: ${{ github.workspace }}/.browser-test
+      TEST_DB_NAME: aDBA_BrowserTest
+      APPROVAL_BASE_URL: http://localhost:9001
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Create throwaway credentials and start SQL Server
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUN_DIR"
+          printf 'T1!%s' "$(openssl rand -hex 16)" > "$RUN_DIR/sa-password.txt"
+          openssl rand -hex 16 > "$RUN_DIR/approver-password.txt"
+          printf '{"hmac":{"signingKey":"%s"}}' "$(openssl rand -hex 32)" > "$RUN_DIR/notify.secrets.json"
+          ACCEPT_EULA=Y MSSQL_PID=Developer MSSQL_SA_PASSWORD="$(cat "$RUN_DIR/sa-password.txt")" \
+            docker run -d --name mssql -p 127.0.0.1:14333:1433 \
+            -e ACCEPT_EULA -e MSSQL_PID -e MSSQL_SA_PASSWORD mcr.microsoft.com/mssql/server:2022-latest
+
+      - name: Build the DACPAC
+        shell: pwsh
+        run: |
+          dotnet build sql/aDBA.Database.sqlproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($pkg in 'microsoft.sqlserver.dacpacs.master', 'microsoft.sqlserver.dacpacs.msdb') {
+            $dac = Get-ChildItem "$HOME/.nuget/packages/$pkg" -Recurse -Filter '*.dacpac' | Select-Object -First 1
+            Copy-Item $dac.FullName "sql/bin/Release/$($dac.Name)" -Force
+          }
+          dotnet tool install -g microsoft.sqlpackage
+
+      - name: Install Playwright
+        working-directory: tests/browser
+        run: |
+          npm ci
+          npx playwright install chromium --with-deps
+
+      - name: Publish the database and start the approval endpoint
+        shell: pwsh
+        run: ./tests/browser/Start-TestEndpoint.ps1 -RunDir $env:RUN_DIR -SqlInstance 'localhost,14333' -Database $env:TEST_DB_NAME -Port 9001
+
+      - name: Run browser tests
+        working-directory: tests/browser
+        run: npx playwright test
+        env:
+          SECRETS_DIR: ${{ env.RUN_DIR }}
+
+      - name: Endpoint log
+        if: always()
+        run: cat "$RUN_DIR/endpoint.log" "$RUN_DIR/endpoint.err" 2>/dev/null || true
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: tests/browser/playwright-report/
+          retention-days: 7
+          if-no-files-found: ignore

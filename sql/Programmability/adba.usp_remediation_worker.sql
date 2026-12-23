@@ -1,0 +1,252 @@
+-- =============================================================================
+-- adba.usp_remediation_worker — the queue consumer (ADR-005 "remediation worker").
+-- =============================================================================
+-- The async executor. Dequeues ADBA_REMEDIATE items from the vendored
+-- dbo.sqlwatch_meta_action_queue (the dispatch seam, ARCHITECTURE §2), resolves the
+-- parameterised script_template from adba.action_catalog, executes it UNDER a try/catch
+-- with before/after capture, and records the terminal outcome in adba.remediation_audit.
+--
+-- RUNNABLE two ways (ADR-005): async via the vendored Service Broker service
+-- (dbo.sqlwatch_exec) activating this proc, OR a poll fallback (a SQL Agent job calls
+-- it on a cadence). Both call the SAME body; this proc is the poll fallback and the
+-- Broker activation target.
+--
+-- INPUT:
+--   @max_items  cap on items processed per invocation (poll batch size). Default 10.
+--   @debug      print the resolved script + queue item instead of executing (dry-run aid).
+--   @at_local   evaluation instant for the window gate (server-local); defaults to SYSDATETIME().
+--
+-- WINDOW GATE: an action that needs a maintenance window stays on the queue until
+-- one opens (adba.ufn_approved_action_wait). If none opens within
+-- adba.config 'approved_action_max_wait_days' (default 8) it is closed as failed and audited,
+-- so an old request cannot run long after the reason for it has passed.
+--
+-- SAFETY / STRUCTURE:
+--   * Idempotent + re-entrant: claims each item by flipping exec_status NULL->'PROCESSING'
+--     in a single atomic UPDATE (so two workers never grab the same row).
+--   * Each item runs in its OWN try/catch; one failure never aborts the batch.
+--   * The dispatcher already wrote a 'success' (dispatched) audit row; the worker writes
+--     a SECOND audit row for the EXECUTION result (success|failed) with before/after.
+--   * script_template is executed via sp_executesql with a FIXED, TYPED parameter
+--     contract — the template is committed, code-reviewed catalog content, never free
+--     text from a check. The worker NEVER string-concatenates any value into the template;
+--     every per-action target (database, object, plan handle, blocker spid, file, size,
+--     job) is bound as a strongly-typed sp_executesql parameter, sourced from the small
+--     JSON descriptor the dispatcher enqueued ($.params). Identifiers inside a template
+--     are QUOTENAME()'d before use, so even a bound identifier cannot break out (ADR-010).
+--   * Honours catalog.enabled and platform availability defensively.
+--
+-- NB: the actual SAFE-AUTO action bodies (UPDATE STATISTICS etc.) are template content,
+-- seeded by Seed.RemediationEngine.sql.
+-- =============================================================================
+CREATE PROCEDURE [adba].[usp_remediation_worker]
+    @max_items INT = 10,
+    @debug     BIT = 0,
+    @at_local  DATETIME2 (0) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @this_instance VARCHAR (32) = CONVERT(VARCHAR(32), SERVERPROPERTY('ServerName'));
+    DECLARE @processed INT = 0, @start_trancount INT = @@TRANCOUNT;
+    DECLARE @now_local DATETIME2 (0);
+
+    -- Fixes that have waited too long are closed, not run.
+    DECLARE @max_wait_days INT =
+        TRY_CONVERT(INT, (SELECT config_value FROM adba.config WHERE config_key = N'approved_action_max_wait_days'));
+    SET @max_wait_days = CASE WHEN @max_wait_days > 0 THEN @max_wait_days ELSE 8 END;
+
+    DECLARE @lapsed TABLE (sql_instance VARCHAR (32), action_exec NVARCHAR (MAX));
+    UPDATE q
+        SET exec_status = 'FAILED', exec_time_end = SYSDATETIME()
+    OUTPUT inserted.sql_instance, CONVERT(NVARCHAR(MAX), inserted.action_exec) INTO @lapsed (sql_instance, action_exec)
+    FROM dbo.sqlwatch_meta_action_queue q
+    WHERE q.action_exec_type = 'ADBA_REMEDIATE'
+      AND q.exec_status IS NULL
+      AND q.time_queued < DATEADD(DAY, -@max_wait_days, SYSDATETIME())
+      AND ISJSON(q.action_exec) = 1;
+
+    INSERT INTO adba.remediation_audit
+        (sql_instance, action_code, tier, trigger_ref, approval_id, outcome, error_text, actor, completed_utc)
+    SELECT l.sql_instance, JSON_VALUE(l.action_exec, N'$.action_code'),
+           CASE WHEN JSON_VALUE(l.action_exec, N'$.approval_id') IS NULL THEN N'SAFE_AUTO' ELSE N'APPROVAL' END,
+           JSON_VALUE(l.action_exec, N'$.trigger_ref'), TRY_CONVERT(BIGINT, JSON_VALUE(l.action_exec, N'$.approval_id')),
+           N'failed', CONCAT(N'queued, but not run within ', @max_wait_days, N' days; if it is still needed it will be raised again'),
+           N'system', SYSUTCDATETIME()
+    FROM @lapsed l;
+
+    WHILE @processed < @max_items
+    BEGIN
+        ---------------------------------------------------------------------
+        -- Atomically claim the next queued ADBA_REMEDIATE item for this instance.
+        -- The UPDATE..OUTPUT with the NULL exec_status predicate is the claim: only
+        -- one worker can transition a given row NULL -> 'PROCESSING'.
+        ---------------------------------------------------------------------
+        DECLARE @claimed TABLE
+        (
+            queue_item_id BIGINT,
+            sql_instance  VARCHAR (32),
+            action_exec   NVARCHAR (MAX)
+        );
+        DELETE FROM @claimed;
+
+        -- Re-read the clock for every item: a long fix can outlast the window it started in.
+        SET @now_local = ISNULL(@at_local, CONVERT(DATETIME2(0), SYSDATETIME()));
+
+        ;WITH nxt AS
+        (
+            SELECT TOP (1) q.*
+            FROM dbo.sqlwatch_meta_action_queue q WITH (READPAST, UPDLOCK, ROWLOCK)
+            WHERE q.action_exec_type = N'ADBA_REMEDIATE'
+              AND q.exec_status IS NULL
+              AND NOT EXISTS
+              (
+                  SELECT 1
+                  FROM adba.ufn_approved_action_wait(CONVERT(NVARCHAR(MAX), q.action_exec), q.sql_instance, @now_local) w
+                  WHERE w.must_wait = 1
+              )
+            ORDER BY q.queue_item_id ASC
+        )
+        UPDATE nxt
+            SET exec_status = N'PROCESSING',
+                exec_time_start = SYSDATETIME()
+        OUTPUT inserted.queue_item_id, inserted.sql_instance,
+               CONVERT(NVARCHAR(MAX), inserted.action_exec)
+          INTO @claimed (queue_item_id, sql_instance, action_exec);
+
+        IF NOT EXISTS (SELECT 1 FROM @claimed) BREAK;   -- queue drained
+
+        DECLARE @queue_item_id BIGINT, @q_instance VARCHAR (32), @exec NVARCHAR (MAX);
+        SELECT @queue_item_id = queue_item_id, @q_instance = sql_instance, @exec = action_exec
+        FROM @claimed;
+
+        -- Parse the descriptor the dispatcher enqueued (action_code + audit/trigger ids).
+        DECLARE @action_code NVARCHAR (64) = JSON_VALUE(@exec, N'$.action_code');
+        DECLARE @dispatch_audit_id BIGINT = TRY_CONVERT(BIGINT, JSON_VALUE(@exec, N'$.audit_id'));
+        DECLARE @trigger_ref NVARCHAR (256) = JSON_VALUE(@exec, N'$.trigger_ref');
+        DECLARE @window_id INT = TRY_CONVERT(INT, JSON_VALUE(@exec, N'$.window_id'));
+
+        -- Per-action targets. The dispatcher places these in the descriptor's $.params
+        -- object (sourced from the trigger context). They are read here as TYPED values and
+        -- bound to the template via sp_executesql — NEVER concatenated. A template that does
+        -- not use a given parameter simply ignores it; the binding contract is fixed so the
+        -- catalog content can rely on it. All identifier-shaped params (@database_name,
+        -- @object_name, @schema_name, @file_name, @job_name) are QUOTENAME()'d INSIDE the
+        -- template before use.
+        DECLARE @database_name SYSNAME       = JSON_VALUE(@exec, N'$.params.database_name');
+        DECLARE @schema_name   SYSNAME       = JSON_VALUE(@exec, N'$.params.schema_name');
+        DECLARE @object_name   SYSNAME       = JSON_VALUE(@exec, N'$.params.object_name');
+        DECLARE @index_name    SYSNAME       = JSON_VALUE(@exec, N'$.params.index_name');
+        DECLARE @file_name     SYSNAME       = JSON_VALUE(@exec, N'$.params.file_name');
+        DECLARE @job_name      SYSNAME       = JSON_VALUE(@exec, N'$.params.job_name');
+        DECLARE @backup_type   NVARCHAR(4)   = JSON_VALUE(@exec, N'$.params.backup_type');
+        DECLARE @new_size_mb   INT           = TRY_CONVERT(INT, JSON_VALUE(@exec, N'$.params.new_size_mb'));
+        DECLARE @blocker_spid  INT           = TRY_CONVERT(INT, JSON_VALUE(@exec, N'$.params.blocker_spid'));
+        DECLARE @blocker_login_time DATETIME = TRY_CONVERT(DATETIME, JSON_VALUE(@exec, N'$.params.blocker_login_time'), 126);
+        -- plan_handle arrives as a hex string ('0x06000...'); CONVERT(VARBINARY, .., 1)
+        -- parses the hex literal safely (no concatenation into SQL).
+        DECLARE @plan_handle   VARBINARY(64) =
+            TRY_CONVERT(VARBINARY(64), JSON_VALUE(@exec, N'$.params.plan_handle'), 1);
+
+        DECLARE @template NVARCHAR (MAX), @tier NVARCHAR (16), @enabled BIT, @is_reversible BIT;
+        SELECT @template = script_template, @tier = tier, @enabled = enabled, @is_reversible = is_reversible
+        FROM adba.action_catalog
+        WHERE action_code = @action_code;
+
+        DECLARE @before NVARCHAR (MAX) = NULL, @after NVARCHAR (MAX) = NULL;
+        DECLARE @exec_outcome NVARCHAR (16), @err NVARCHAR (MAX) = NULL, @final_status VARCHAR (50);
+
+        BEGIN TRY
+            IF @template IS NULL OR @enabled = 0
+                THROW 50000, 'action_code missing/disabled in catalog at execution time', 1;
+
+            -- Before snapshot hook. Seed a baseline linkage record; a REVERSIBLE action's
+            -- template OVERWRITES @before_snapshot (OUTPUT) with the captured undo (e.g. the
+            -- prior index definition, the prior file size, the prior sp_configure value) so the
+            -- audit row carries the rollback payload. The seed is the fallback for non-reversible
+            -- actions / templates that capture nothing.
+            SET @before = CONCAT(N'{"dispatch_audit_id":', ISNULL(CONVERT(NVARCHAR(20), @dispatch_audit_id), N'null'),
+                                 N',"is_reversible":', CASE WHEN @is_reversible = 1 THEN N'true' ELSE N'false' END,
+                                 N',"captured_utc":"', CONVERT(NVARCHAR(30), SYSUTCDATETIME(), 127), N'"}');
+
+            IF @debug = 1
+            BEGIN
+                PRINT CONCAT(N'[worker] would run action_code=', @action_code,
+                             N' on ', @q_instance, N' template:');
+                PRINT @template;
+            END
+            ELSE
+            BEGIN
+                -- Execute the committed, parameterised template against the FIXED typed
+                -- parameter contract. Every per-action target is a bound sp_executesql
+                -- parameter — the worker NEVER concatenates a value into @template. A template
+                -- ignores params it does not need; the contract is stable so catalog content
+                -- can rely on it.
+                --
+                -- XACT_ABORT is turned OFF *only* around the template exec so a runtime error
+                -- inside the action is CATCHable and does NOT doom the surrounding transaction
+                -- (the worker must isolate one item's failure and still write its audit row +
+                -- close the queue item). Restored to ON immediately after.
+                SET XACT_ABORT OFF;
+                EXEC sys.sp_executesql @template,
+                    N'@sql_instance varchar(32),
+                      @database_name sysname, @schema_name sysname, @object_name sysname,
+                      @index_name sysname, @file_name sysname, @job_name sysname,
+                      @new_size_mb int, @blocker_spid int, @blocker_login_time datetime, @plan_handle varbinary(64),
+                      @backup_type nvarchar(4),
+                      @before_snapshot nvarchar(max) OUTPUT, @after_snapshot nvarchar(max) OUTPUT',
+                    @sql_instance  = @q_instance,
+                    @database_name = @database_name,
+                    @schema_name   = @schema_name,
+                    @object_name   = @object_name,
+                    @index_name    = @index_name,
+                    @file_name     = @file_name,
+                    @job_name      = @job_name,
+                    @new_size_mb   = @new_size_mb,
+                    @blocker_spid  = @blocker_spid,
+                    @blocker_login_time = @blocker_login_time,
+                    @plan_handle   = @plan_handle,
+                    @backup_type   = @backup_type,
+                    @before_snapshot = @before OUTPUT,
+                    @after_snapshot  = @after OUTPUT;
+                SET XACT_ABORT ON;
+            END;
+
+            -- Default the after-snapshot only if the template captured nothing (templates
+            -- that record post-state OUTPUT into @after_snapshot themselves).
+            IF @after IS NULL
+                SET @after = CONCAT(N'{"completed_utc":"', CONVERT(NVARCHAR(30), SYSUTCDATETIME(), 127), N'"}');
+            SET @exec_outcome = N'success';
+            SET @final_status = 'OK';
+        END TRY
+        BEGIN CATCH
+            SET XACT_ABORT ON;   -- ensure restored even if the error fired mid-template
+            SET @err = ERROR_MESSAGE();
+            -- A failed DDL trigger in the target database can leave its transaction open, which
+            -- would undo the audit row and put this item back on the queue.
+            IF @start_trancount = 0 AND @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+            SET @exec_outcome = N'failed';
+            SET @final_status = 'FAILED';
+        END CATCH;
+
+        -- Write the EXECUTION audit row (second row; dispatcher wrote the dispatch row).
+        INSERT INTO adba.remediation_audit
+            (sql_instance, action_code, tier, trigger_ref, before_snapshot, after_snapshot,
+             window_id, outcome, error_text, actor, completed_utc)
+        VALUES
+            (@q_instance, @action_code, ISNULL(@tier, N'SAFE_AUTO'), @trigger_ref, @before, @after,
+             @window_id, @exec_outcome, @err, N'system', SYSUTCDATETIME());
+
+        -- Close out the queue item.
+        UPDATE dbo.sqlwatch_meta_action_queue
+            SET exec_status = @final_status,
+                exec_time_end = SYSDATETIME()
+        WHERE sql_instance = @q_instance AND queue_item_id = @queue_item_id;
+
+        SET @processed = @processed + 1;
+    END;
+
+    RETURN @processed;
+END;
+GO

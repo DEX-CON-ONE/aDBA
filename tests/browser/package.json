@@ -1,0 +1,12 @@
+{
+  "name": "adba-browser-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.45.0",
+    "mssql": "^12.8.9"
+  }
+}

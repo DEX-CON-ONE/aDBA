@@ -1,0 +1,410 @@
+name: CI
+
+# Build + tSQLt pipeline (docs/CI.md).
+# Hard gates: DACPAC build (warnings-as-errors), secret-scan, PSScriptAnalyzer,
+# and the tSQLt suite published to a disposable SQL Server 2022 service container.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Static gates: secret scan + PSScriptAnalyzer. Fast, no SQL needed.
+  # ---------------------------------------------------------------------------
+  static-checks:
+    name: Static checks (secret scan + PSScriptAnalyzer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Secret-scan gate
+        shell: pwsh
+        run: ./scripts/secure/Invoke-SecretScanGate.ps1
+
+      - name: PSScriptAnalyzer gate
+        shell: pwsh
+        run: ./scripts/secure/Invoke-PSScriptAnalyzerGate.ps1
+
+  # ---------------------------------------------------------------------------
+  # Pester tests for the PowerShell scripts. They need no SQL Server. The suite
+  # uses Pester 4 syntax. Windows also runs it in Windows PowerShell 5.1.
+  # ---------------------------------------------------------------------------
+  pester:
+    name: PowerShell tests (${{ matrix.os }}, ${{ matrix.shell }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, shell: pwsh }
+          - { os: windows-2022, shell: pwsh }
+          - { os: windows-2022, shell: powershell }
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run Pester
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Install-Module Pester -RequiredVersion 4.10.1 -Scope CurrentUser -Force -SkipPublisherCheck
+          Import-Module Pester -RequiredVersion 4.10.1
+          if (-not $env:WINDIR) { $env:WINDIR = '/nowin' }  # Verify-Install.Tests.ps1 reads it
+          $r = Invoke-Pester -Path ./tests -PassThru
+          if ($r.TotalCount -eq 0 -or $r.FailedCount -gt 0) { exit 1 }
+
+  # ---------------------------------------------------------------------------
+  # Build the single aDBA.dacpac. TreatTSqlWarningsAsErrors=True in the sqlproj
+  # makes any T-SQL warning fail the build (required gate). Artifact is uploaded
+  # and reused by the tSQLt job.
+  # ---------------------------------------------------------------------------
+  build-dacpac:
+    name: Build DACPAC (warnings = errors)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build aDBA.dacpac (Release)
+        run: dotnet build sql/aDBA.Database.sqlproj -c Release
+
+      - name: Assert DACPAC produced
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'sql/bin/Release/aDBA.dacpac')) {
+            Write-Error 'aDBA.dacpac was not produced by the build.'
+            exit 1
+          }
+          Write-Host 'aDBA.dacpac built OK.'
+
+      - name: Stage system DACPACs next to aDBA.dacpac
+        shell: pwsh
+        run: |
+          # aDBA.dacpac carries references to master.dacpac / msdb.dacpac (from the
+          # Microsoft.SqlServer.Dacpacs.Master/Msdb PackageReferences). sqlpackage
+          # Publish must find those files alongside aDBA.dacpac, so copy them out of
+          # the restored NuGet packages into bin/Release before uploading.
+          $out = 'sql/bin/Release'
+          foreach ($pkg in 'microsoft.sqlserver.dacpacs.master','microsoft.sqlserver.dacpacs.msdb') {
+            $dac = Get-ChildItem "$HOME/.nuget/packages/$pkg" -Recurse -Filter '*.dacpac' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $dac) { Write-Error "No dacpac found in NuGet package '$pkg'."; exit 1 }
+            Copy-Item $dac.FullName (Join-Path $out $dac.Name) -Force
+            Write-Host "Staged $($dac.Name) from $pkg"
+          }
+          Get-ChildItem $out -Filter *.dacpac | ForEach-Object { Write-Host "  bin/Release: $($_.Name)" }
+
+      - name: Upload DACPAC artifacts (aDBA + system DBs)
+        uses: actions/upload-artifact@v7
+        with:
+          name: adba-dacpac
+          path: sql/bin/Release/*.dacpac
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Build the release zip
+        shell: pwsh
+        run: ./tools/New-ReleasePackage.ps1 -Tag "$env:RELEASE_TAG"
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
+      - name: Upload the release zip
+        uses: actions/upload-artifact@v7
+        with:
+          name: adba-release
+          path: out/
+          retention-days: 7
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # tSQLt suite: publish the DACPAC into a disposable SQL Server container of each
+  # supported version,
+  # install tSQLt (CLR enabled on the TEST instance only), run the suite, fail on
+  # any failed test. The product model stays no-CLR / TRUSTWORTHY OFF — one of the
+  # tests asserts exactly that on the published DB.
+  # ---------------------------------------------------------------------------
+  tsqlt:
+    name: tSQLt suite (SQL Server ${{ matrix.version }} container)
+    runs-on: ubuntu-latest
+    needs: build-dacpac
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['2019', '2022', '2025']
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server:${{ matrix.version }}-latest
+        env:
+          ACCEPT_EULA: 'Y'
+          MSSQL_SA_PASSWORD: ${{ secrets.MSSQL_SA_PASSWORD || 'C1_aDBA_ci!Pass' }}
+          MSSQL_PID: Developer
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$MSSQL_SA_PASSWORD\" -C -Q 'SELECT 1' || /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P \"$MSSQL_SA_PASSWORD\" -Q 'SELECT 1'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+          --health-start-period 30s
+    env:
+      MSSQL_SA_PASSWORD: ${{ secrets.MSSQL_SA_PASSWORD || 'C1_aDBA_ci!Pass' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download DACPAC artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: adba-dacpac
+          path: sql/bin/Release
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install sqlpackage
+        run: |
+          dotnet tool install -g microsoft.sqlpackage
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      - name: Install sqlcmd (mssql-tools)
+        run: |
+          set -euo pipefail
+          if [ ! -x /opt/mssql-tools18/bin/sqlcmd ] && [ ! -x /opt/mssql-tools/bin/sqlcmd ]; then
+            curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo tee /etc/apt/trusted.gpg.d/microsoft.asc > /dev/null
+            curl -fsSL https://packages.microsoft.com/config/ubuntu/22.04/prod.list | sudo tee /etc/apt/sources.list.d/mssql-release.list > /dev/null
+            sudo apt-get update
+            sudo ACCEPT_EULA=Y apt-get install -y mssql-tools18 unixodbc-dev
+          fi
+          echo "/opt/mssql-tools18/bin" >> "$GITHUB_PATH"
+          echo "/opt/mssql-tools/bin" >> "$GITHUB_PATH"
+
+      - name: Wait for SQL Server
+        run: |
+          set -euo pipefail
+          SQLCMD=/opt/mssql-tools18/bin/sqlcmd
+          [ -x "$SQLCMD" ] || SQLCMD=/opt/mssql-tools/bin/sqlcmd
+          for i in $(seq 1 30); do
+            if "$SQLCMD" -S localhost,1433 -U sa -P "$MSSQL_SA_PASSWORD" -C -Q "SELECT @@VERSION" >/dev/null 2>&1; then
+              echo "SQL Server is up."; exit 0
+            fi
+            echo "waiting for SQL Server ($i)..."; sleep 5
+          done
+          echo "SQL Server did not become ready in time." >&2; exit 1
+
+      - name: Run tSQLt suite
+        shell: pwsh
+        run: |
+          ./tests/sql/Invoke-tSQLtSuite.ps1 `
+            -ServerName 'localhost,1433' `
+            -SaPassword "$env:MSSQL_SA_PASSWORD"
+
+      - name: Upload tSQLt results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tsqlt-results-${{ matrix.version }}
+          path: tSQLt.results.xml
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # SQL Server on Windows: the same suite, then a real install with Windows
+  # authentication whose Agent job delivers an alert.
+  # ---------------------------------------------------------------------------
+  windows:
+    name: Windows (SQL Server ${{ matrix.version }})
+    runs-on: windows-2022
+    needs: build-dacpac
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['2019', '2022', '2025']
+    env:
+      MSSQL_SA_PASSWORD: ${{ secrets.MSSQL_SA_PASSWORD || 'C1_aDBA_ci!Pass' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download DACPAC artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: adba-dacpac
+          path: sql/bin/Release
+
+      - name: Install SQL Server
+        uses: tediousjs/setup-sqlserver@659e88bcc7b889d92b261372bc94e1cfae538a0f # v4.1.5
+        with:
+          sqlserver-version: ${{ matrix.version }}
+          sa-password: ${{ env.MSSQL_SA_PASSWORD }}
+
+      - name: Start SQL Server Agent
+        shell: pwsh
+        run: |
+          Get-Service -Name 'MSSQL*', 'SQLAgent*', 'SQLSERVERAGENT' -ErrorAction SilentlyContinue | Format-Table Name, Status, StartType
+          Set-Service -Name SQLSERVERAGENT -StartupType Automatic
+          Start-Service -Name SQLSERVERAGENT
+
+      - name: Install sqlpackage
+        shell: pwsh
+        run: |
+          dotnet tool install -g microsoft.sqlpackage
+          "$HOME/.dotnet/tools" >> $env:GITHUB_PATH
+
+      - name: Run tSQLt suite
+        shell: pwsh
+        run: ./tests/sql/Invoke-tSQLtSuite.ps1 -ServerName 'localhost' -SaPassword "$env:MSSQL_SA_PASSWORD"
+
+      - name: Download the release zip
+        uses: actions/download-artifact@v8
+        with:
+          name: adba-release
+          path: out
+
+      - name: Install the release on Windows and deliver an alert
+        shell: pwsh
+        run: |
+          Expand-Archive -Path out/adba-*.zip -DestinationPath package
+          ./tests/windows/Invoke-WindowsInstallTest.ps1 -PackageRoot (Get-Item package/adba-*).FullName
+
+  # ---------------------------------------------------------------------------
+  # Central view: three real instances. Two report to the third through the real
+  # sender and receiver, then things are stopped to see who notices.
+  # ---------------------------------------------------------------------------
+  central-view:
+    name: Central view (SQL Server 2022 and 2019 containers)
+    runs-on: ubuntu-latest
+    needs: build-dacpac
+    env:
+      MSSQL_SA_PASSWORD: ${{ secrets.MSSQL_SA_PASSWORD || 'C1_aDBA_ci!Pass' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Start three SQL Servers
+        run: |
+          start() { docker run -d --name "$1" --hostname "$1" -p "127.0.0.1:$2:1433" -e ACCEPT_EULA=Y -e MSSQL_PID=Developer -e MSSQL_SA_PASSWORD -e MSSQL_AGENT_ENABLED=true "mcr.microsoft.com/mssql/server:$3-latest"; }
+          start central 14401 2022 &
+          start agent22 14402 2022 &
+          start agent19 14403 2019 &
+          wait
+
+      - name: Download DACPAC artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: adba-dacpac
+          path: sql/bin/Release
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install sqlpackage
+        run: |
+          dotnet tool install -g microsoft.sqlpackage
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      - name: Wait for the SQL Servers
+        run: |
+          for c in central agent22 agent19; do
+            for i in $(seq 1 60); do
+              docker exec "$c" bash -c 'S=/opt/mssql-tools18/bin/sqlcmd; [ -x $S ] || S=/opt/mssql-tools/bin/sqlcmd; $S -C -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -b -Q "SELECT 1"' >/dev/null 2>&1 && echo "$c is up" && break
+              [ "$i" -lt 60 ] || { docker logs "$c" | tail -20; exit 1; }
+              sleep 3
+            done
+          done
+
+      - name: Run the central view test
+        shell: pwsh
+        run: |
+          ./tests/sql/Invoke-CentralViewTest.ps1 `
+            -CentralServer '127.0.0.1,14401' `
+            -AgentServer '127.0.0.1,14402', '127.0.0.1,14403' `
+            -SaPassword "$env:MSSQL_SA_PASSWORD"
+
+  # ---------------------------------------------------------------------------
+  # Central view on Windows: the same cases across two instances, then what only
+  # Windows can show: HTTPS without a proxy, the Agent job sending, key file rights.
+  # ---------------------------------------------------------------------------
+  central-view-windows:
+    name: Central view (Windows)
+    runs-on: windows-2022
+    needs: build-dacpac
+    timeout-minutes: 45
+    env:
+      MSSQL_SA_PASSWORD: ${{ secrets.MSSQL_SA_PASSWORD || 'C1_aDBA_ci!Pass' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download DACPAC artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: adba-dacpac
+          path: sql/bin/Release
+
+      - name: Install SQL Server
+        uses: tediousjs/setup-sqlserver@659e88bcc7b889d92b261372bc94e1cfae538a0f # v4.1.5
+        with:
+          sqlserver-version: '2022'
+          sa-password: ${{ env.MSSQL_SA_PASSWORD }}
+
+      - name: Install a second instance and start both Agents
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem "$env:RUNNER_TOOL_CACHE/sqlserver" -Recurse -Filter setup.exe | Select-Object -First 1
+          $options = '/q', '/ACTION=Install', '/FEATURES=SQLEngine', '/INSTANCENAME=AGENT1', '/SQLSYSADMINACCOUNTS=BUILTIN\Administrators',
+            '/TCPENABLED=1', '/SECURITYMODE=SQL', "/SAPWD=$env:MSSQL_SA_PASSWORD", '/IACCEPTSQLSERVERLICENSETERMS'
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList $options -Wait -PassThru
+          if ($p.ExitCode -notin 0, 3010) { throw "SQL Server setup failed: $($p.ExitCode)" }
+          Start-Service -Name 'SQLSERVERAGENT', 'SQLAgent$AGENT1'
+          $tcp = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\MSSQL16.AGENT1\MSSQLServer\SuperSocketNetLib\Tcp\IPAll'
+          "AGENT1_PORT=$($tcp.TcpDynamicPorts)" >> $env:GITHUB_ENV
+
+      - name: Install sqlpackage
+        shell: pwsh
+        run: |
+          dotnet tool install -g microsoft.sqlpackage
+          "$HOME/.dotnet/tools" >> $env:GITHUB_PATH
+
+      - name: Run the central view on Windows
+        shell: pwsh
+        run: ./tests/windows/Invoke-WindowsCentralViewTest.ps1 -CentralServer 'localhost' -AgentServer "localhost,$env:AGENT1_PORT" -SaPassword "$env:MSSQL_SA_PASSWORD"
+
+  # ---------------------------------------------------------------------------
+  # A version tag (v1.0.0) that passes every test becomes a draft release. A
+  # person checks it and publishes it.
+  # ---------------------------------------------------------------------------
+  release:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    needs: [static-checks, pester, build-dacpac, tsqlt, windows, central-view, central-view-windows]
+    permissions:
+      contents: write
+    steps:
+      - name: Download the release zip
+        uses: actions/download-artifact@v8
+        with:
+          name: adba-release
+          path: out
+
+      - name: Create the draft release
+        run: gh release create "$RELEASE_TAG" out/* --draft --verify-tag --generate-notes --title "aDBA $RELEASE_TAG" $PRERELEASE
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ contains(github.ref_name, '-') && '--prerelease' || '' }}

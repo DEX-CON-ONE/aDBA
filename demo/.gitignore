@@ -1,0 +1,9 @@
+# aDBA demo - never commit run output or any real secret store.
+# Evidence artifacts produced by 10_evidence.ps1.
+out/
+
+# Any local secret store dropped under demo/ (the tracked file is the *.example.json
+# template only; the REAL one lives at scripts/notify.secrets.json and is gitignored
+# repo-wide). Belt-and-braces in case someone copies it here.
+*.secrets.json
+notify.secrets.json

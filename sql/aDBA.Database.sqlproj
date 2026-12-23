@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  aDBA SSDT/DACPAC project (SDK-style, Microsoft.Build.Sql).
+  Builds with: dotnet build sql/aDBA.Database.sqlproj -c Release
+  Produces:    sql/bin/Release/aDBA.dacpac
+
+  Target platform is SQL Server 2019 so the single DACPAC publishes
+  cleanly to both SQL Server 2019 and 2022 (forward-compatible).
+  See docs/BUILD.md, docs/adr/ADR-001-embedding-single-dacpac.md.
+-->
+<Project Sdk="Microsoft.Build.Sql/2.2.0">
+  <PropertyGroup>
+    <!-- DACPAC artifact name: aDBA.dacpac (SqlTargetName drives the .dacpac filename) -->
+    <Name>aDBA</Name>
+    <SqlTargetName>aDBA</SqlTargetName>
+    <DSP>Microsoft.Data.Tools.Schema.Sql.Sql150DatabaseSchemaProvider</DSP>
+    <ModelCollation>1033, CI</ModelCollation>
+    <DefaultCollation>SQL_Latin1_General_CP1_CI_AS</DefaultCollation>
+    <OutputType>Database</OutputType>
+    <TreatTSqlWarningsAsErrors>True</TreatTSqlWarningsAsErrors>
+    <SuppressTSqlWarnings></SuppressTSqlWarnings>
+    <ValidateCasingOnIdentifiers>True</ValidateCasingOnIdentifiers>
+  </PropertyGroup>
+
+  <!--
+    DB-level options baked into the model (ADR-001/010, ARCHITECTURE §4).
+    These are emitted into the DACPAC model and applied on Publish:
+      READ_COMMITTED_SNAPSHOT = ON
+      ALLOW_SNAPSHOT_ISOLATION = ON
+      RECOVERY = SIMPLE
+      ENABLE_BROKER (Service Broker)
+      TRUSTWORTHY = OFF (no CLR / no UNSAFE assembly)
+  -->
+  <PropertyGroup>
+    <ReadCommittedSnapshot>True</ReadCommittedSnapshot>
+    <AllowSnapshotIsolation>True</AllowSnapshotIsolation>
+    <Recovery>SIMPLE</Recovery>
+    <ServiceBrokerOption>EnableBroker</ServiceBrokerOption>
+    <Trustworthy>False</Trustworthy>
+  </PropertyGroup>
+
+  <!--
+    Build items. Microsoft.Build.Sql SDK globs **/*.sql into <Build> by default,
+    so the aDBA-owned layer (Security, Tables\adba.*) AND the vendored SQLWATCH
+    subset under sql\dbo\** are all compiled automatically — no explicit <Build>
+    lines needed. We only carve out the post-deploy fragments (pulled via :r,
+    must not compile standalone) and non-build markers below.
+  -->
+  <!--
+    System database references. The vendored SQLWATCH engine reads sys.* DMVs
+    (master) and msdb.dbo.* (Agent job metadata). The SDK-style equivalent of the
+    legacy master.dacpac / msdb.dacpac ArtifactReferences is a PackageReference to
+    the official system-database DACPAC NuGet packages, with DatabaseVariableLiteralValue
+    so three-part names (msdb.dbo.*) resolve. master is the implicit/default DB so no
+    literal needed; msdb is referenced as a separate database.
+  -->
+  <ItemGroup>
+    <!-- Versions pinned to the 150 line to match the Sql150 DSP (a 170 msdb.dacpac
+         fails to load against Sql150 → SQL72025 and all msdb refs go unresolved). -->
+    <PackageReference Include="Microsoft.SqlServer.Dacpacs.Master" Version="150.1.2" />
+    <PackageReference Include="Microsoft.SqlServer.Dacpacs.Msdb" Version="150.0.1">
+      <DatabaseVariableLiteralValue>msdb</DatabaseVariableLiteralValue>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      Narrow, justified warning suppression: usp_sqlwatch_internal_create_agent_job
+      UPDATEs / SELECTs the global temp tables ##sqlwatch_jobs and ##sqlwatch_steps that
+      are CREATEd at runtime by its caller usp_sqlwatch_config_create_default_agent_jobs.
+      SSDT cannot model a global temp table whose lifetime spans separate procedures, so
+      it raises SQL71502 (unresolved reference) for the ## refs. These are real runtime
+      objects, not a curation gap — suppression is scoped to this single file only.
+    -->
+    <Build Update="dbo\Procedures\usp_sqlwatch_internal_create_agent_job.sql">
+      <SuppressTSqlWarnings>71502</SuppressTSqlWarnings>
+    </Build>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Post-deploy entry point (idempotent seeds) -->
+    <PostDeploy Include="Scripts\Script.PostDeployment.sql" />
+    <!-- Seed fragments are pulled in via :r and must not compile on their own -->
+    <Build Remove="Scripts\PostDeploy\Seed.Versions.sql" />
+    <Build Remove="Scripts\PostDeploy\Seed.Config.sql" />
+    <Build Remove="Scripts\PostDeploy\Seed.SqlwatchConfig.sql" />
+    <Build Remove="Scripts\PostDeploy\Seed.BaselineMetric.sql" />
+    <Build Remove="Scripts\PostDeploy\Seed.RemediationEngine.sql" />
+    <Build Remove="Scripts\PostDeploy\Seed.CuReference.sql" />
+    <Build Remove="Scripts\PostDeploy\Seed.CheckCatalog.sql" />
+    <Build Remove="Scripts\PostDeploy\Seed.NotificationRouting.sql" />
+    <Build Remove="Scripts\PostDeploy\Seed.ChangeManagement.sql" />
+    <None Include="Scripts\PostDeploy\Seed.Versions.sql" />
+    <None Include="Scripts\PostDeploy\Seed.Config.sql" />
+    <None Include="Scripts\PostDeploy\Seed.SqlwatchConfig.sql" />
+    <None Include="Scripts\PostDeploy\Seed.BaselineMetric.sql" />
+    <None Include="Scripts\PostDeploy\Seed.RemediationEngine.sql" />
+    <None Include="Scripts\PostDeploy\Seed.CuReference.sql" />
+    <None Include="Scripts\PostDeploy\Seed.CheckCatalog.sql" />
+    <None Include="Scripts\PostDeploy\Seed.NotificationRouting.sql" />
+    <None Include="Scripts\PostDeploy\Seed.ChangeManagement.sql" />
+    <!-- Script.PostDeployment.sql is a PostDeploy item, exclude from default Build glob -->
+    <Build Remove="Scripts\Script.PostDeployment.sql" />
+  </ItemGroup>
+</Project>

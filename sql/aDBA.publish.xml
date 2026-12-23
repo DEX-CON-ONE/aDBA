@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  aDBA publish profile.
+
+  Usage (see docs/BUILD.md):
+    sqlpackage /Action:Publish ^
+      /SourceFile:sql/bin/Release/aDBA.dacpac ^
+      /Profile:sql/aDBA.publish.xml ^
+      /TargetServerName:HOST\INSTANCE ^
+      /TargetDatabaseName:aDBA_dev
+
+  TargetConnectionString is intentionally NOT stored here (no server/IP,
+  no credentials committed). Pass /TargetServerName + /TargetDatabaseName
+  on the command line, or use Integrated Security at deploy time.
+
+  Safety: BlockOnPossibleDataLoss=True — a lossy publish fails rather than
+  silently dropping data (ADR-009/010). DropObjectsNotInSource stays FALSE
+  here; turn it on only after reviewing a DeployReport, because it drops
+  objects that aDBA does not ship (ADR-002).
+-->
+<Project ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <TargetDatabaseName>aDBA_dev</TargetDatabaseName>
+    <DeployScriptFileName>aDBA.sql</DeployScriptFileName>
+
+    <!-- Safety guards -->
+    <BlockOnPossibleDataLoss>True</BlockOnPossibleDataLoss>
+    <DropObjectsNotInSource>False</DropObjectsNotInSource>
+    <CreateNewDatabase>False</CreateNewDatabase>
+
+    <!-- Apply the DB-level options from the model on publish -->
+    <ScriptDatabaseOptions>True</ScriptDatabaseOptions>
+    <AllowIncompatiblePlatform>True</AllowIncompatiblePlatform>
+
+    <!-- Keep the deploy quiet and predictable -->
+    <IgnorePermissions>False</IgnorePermissions>
+    <IgnoreRoleMembership>False</IgnoreRoleMembership>
+    <VerifyDeployment>True</VerifyDeployment>
+    <IncludeCompositeObjects>True</IncludeCompositeObjects>
+    <CommentOutSetVarDeclarations>False</CommentOutSetVarDeclarations>
+  </PropertyGroup>
+</Project>
