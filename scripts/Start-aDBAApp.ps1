@@ -147,7 +147,7 @@ function Invoke-aDBADashboardDecision {
 
     # The time limit is set by SQL Server's clock, which is also the one that checks it.
     $rowsAffected = Invoke-aDBASqlNonQueryLocal `
-        -Query "UPDATE adba.approval SET token_hash = @h, expires_utc = DATEADD(MINUTE, @m, SYSUTCDATETIME()) WHERE approval_id = @id AND status = N'pending'" `
+        -Query "UPDATE adba.approval SET token_hash = @h, expires_utc = DATEADD(MINUTE, @m, SYSUTCDATETIME()) WHERE approval_id = @id AND status = N'pending' AND expires_utc > SYSUTCDATETIME()" `
         -Params @{ h = $hashBytes; m = $DashboardTokenTtlMinutes; id = $ApprovalId }
 
     if ($rowsAffected -eq 0) {

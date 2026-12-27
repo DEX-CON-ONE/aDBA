@@ -43,7 +43,9 @@ JOIN (VALUES
         (N'run_checkdb',       N'PERFORMANCE_IMPACTING', N'advisory',      N'standard', 1),
         (N'index_rebuild',     N'SERVICE_AFFECTING',     N'required',      N'normal', 0),
         (N'kill_blocker',      N'SERVICE_AFFECTING',     N'not_applicable', N'emergency', 1),
-        (N'repair_corruption', N'SERVICE_AFFECTING',     N'not_applicable', N'emergency', 0)
+        (N'repair_corruption', N'SERVICE_AFFECTING',     N'not_applicable', N'emergency', 0),
+        (N'fix_config_drift',  N'PERFORMANCE_IMPACTING', N'advisory',      N'normal', 0),
+        (N'remove_crash_dumps', N'NON_IMPACTING',        N'not_applicable', N'standard', 0)
      ) AS src ([action_code], [service_impact], [validation_requirement], [change_class], [auto_allowed])
     ON tgt.[action_code] = src.[action_code]
 WHERE tgt.[service_impact]         <> src.[service_impact]

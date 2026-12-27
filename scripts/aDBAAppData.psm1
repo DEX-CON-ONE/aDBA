@@ -230,6 +230,7 @@ $script:SettingsQueries = [ordered]@{
 SELECT mode = (SELECT config_value FROM adba.config WHERE config_key = N'remediation_mode'),
        backup_folder = (SELECT config_value FROM adba.config WHERE config_key = N'backup_destination'),
        link_address = (SELECT config_value FROM adba.config WHERE config_key = N'approval_endpoint_base_url'),
+       retry_jobs = (SELECT config_value FROM adba.config WHERE config_key = N'retry_job_names'),
        node_role = (SELECT config_value FROM adba.config WHERE config_key = N'node_role'),
        can_change = ISNULL(HAS_PERMS_BY_NAME(N'adba.usp_set_config', N'OBJECT', N'EXECUTE'), 0),
        server_time = SYSDATETIME(), login_name = ORIGINAL_LOGIN(), is_open = wr.is_open, next_window_utc = wr.next_open_utc,

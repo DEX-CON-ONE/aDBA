@@ -23,10 +23,12 @@ actions, the **guard bodies and the template SQL**.
 | `clear_single_plan` (E2) | SAFE_AUTO | no | — | no | ✅/✅/✅ | `DBCC FREEPROCCACHE(@plan_handle)` — **single handle only**, THROWs on NULL (never instance-wide) |
 | `run_backup` (B1/B2) | SAFE_AUTO | yes | free space, checked in the procedure | no (additive) | ✅/✅/✅ | `adba.usp_run_backup`: B1 → full `COPY_ONLY` (`TO DISK`, or `TO URL` on MI); B2 → `BACKUP LOG` (refused on MI) |
 | `run_checkdb` (C1) | SAFE_AUTO | yes | — | no (read-only) | ✅/✅/✅ | `DBCC CHECKDB(...) WITH NO_INFOMSGS` — no repair clause => cannot modify data |
-| `retry_job` (G1) | SAFE_AUTO | no | — | no | ✅/✅/✅ | `msdb.dbo.sp_start_job @job_name` once; refuses if already running |
+| `retry_job` (G1) | SAFE_AUTO | no | — | no | ✅/✅/✅ | `msdb.dbo.sp_start_job @job_name`, at most once in 24 hours, and only for aDBA's own jobs and those you name in `retry_job_names`; refuses if already running. `success` means the job started: G1 shows whether it then worked |
 | `kill_blocker` (F1) | SAFE_AUTO **(guarded)** | no | app_allowlist, victim_count, not_system, small_rollback | session-level (capture) | ✅/✅/✅ | re-validates user spid (>50) then `KILL`; captures blocker session/login/program first |
 | `index_rebuild` (J2) | APPROVAL | yes | — | capture (pre-DDL def) | ✅/✅/✅ | `ALTER INDEX REBUILD`; captures prior index definition (name/type/fill_factor) |
-| `grow_file` (D1/D2) | APPROVAL | no | — | capture (prior size) | ✅/✅/❌ | `ALTER DATABASE MODIFY FILE (SIZE=)`, **grow-only**; captures prior size; N/A on MI (managed storage) |
+| `grow_file` (D1) | APPROVAL | no | — | capture (prior size) | ✅/✅/❌ | `ALTER DATABASE MODIFY FILE (SIZE=)`, **grow-only**; captures prior size; N/A on MI (managed storage) |
+| `fix_config_drift` (H1) | APPROVAL | yes | — | capture (old values) | ✅/✅/✅ | `adba.usp_fix_config_drift`: MAXDOP 0 → CPUs per NUMA node, at most 8; cost threshold 5 → 50; auto-shrink and auto-close off; page verify `CHECKSUM`. Values somebody has chosen are left alone. Refuses if another server setting is waiting to be applied |
+| `remove_crash_dumps` (D4) | APPROVAL | no | — | no | ✅/✅/❌ | `adba.usp_crash_dumps`: deletes dumps older than 7 days, always keeping the newest two |
 | `repair_corruption` (C2) | APPROVAL **+ always pages a human** | no | — | no | ✅/✅/❌ | **never auto** — template THROWs on the unattended path; real REPAIR only via approved-execution path; N/A on MI |
 
 Tiers come straight from canon §2. The SAFE-AUTO line (incl. guarded `kill_blocker` on by

@@ -168,7 +168,10 @@ GO
 --   clear_single_plan E2     SAFE_AUTO, never instance-wide.
 --   kill_blocker      F1     SAFE_AUTO (guarded): app_allowlist + small_rollback + victim_count;
 --                            any guard fail -> APPROVAL (Decision D2: on by default).
---   grow_file         D1/D2  APPROVAL (disk headroom check; shrink is a separate approval).
+--   grow_file         D1     APPROVAL (disk headroom check; shrink is a separate approval). Never
+--                            linked to D2: growing a file makes a full disk worse.
+--   fix_config_drift  H1     APPROVAL, window-gated; the old values are captured.
+--   remove_crash_dumps D4    APPROVAL; deletes files, so it can never be automatic.
 --   repair_corruption C2     APPROVAL + ALWAYS pages a human; never auto-repair.
 -------------------------------------------------------------------------------
 MERGE [adba].[action_catalog] AS tgt
@@ -201,8 +204,8 @@ SET @after_snapshot = N''{"action":"run_checkdb","database":"'' + @database_name
          N'{"max_age_days": 7, "off_peak": true}',
          CONVERT(BIT,1), CONVERT(BIT,1), CONVERT(BIT,1), CONVERT(BIT,1)),
 
-        -- retry_job (G1): SAFE_AUTO, idempotent jobs only, retry ONCE. Guarded by the fact the
-        -- dispatcher only links retry_job to idempotent maintenance jobs; the worker starts the
+        -- retry_job (G1): SAFE_AUTO, idempotent jobs only, retry ONCE. adba.usp_process_remediations
+        -- offers only aDBA's own jobs and those named in adba.config retry_job_names; the worker starts the
         -- job by NAME (bound parameter to sp_start_job — never concatenated). No undo.
         (N'retry_job',
          N'Retry idempotent maintenance job once (G1)',
@@ -273,13 +276,13 @@ SET @after_snapshot = N''{"action":"kill_blocker","killed_spid":'' + CAST(@block
          N'{"min_block_seconds": 30, "min_victims": 3}',
          CONVERT(BIT,1), CONVERT(BIT,1), CONVERT(BIT,1), CONVERT(BIT,1)),
 
-        -- grow_file (D1/D2): APPROVAL. ALTER DATABASE MODIFY FILE (SIZE=). Capture prior size
+        -- grow_file (D1): APPROVAL. ALTER DATABASE MODIFY FILE (SIZE=). Capture prior size
         -- into before_snapshot (reversibility: prior size recorded; a shrink-back is a SEPARATE
         -- approval). Disk-headroom is a pre-check (must grow, never shrink, here). N/A on MI:
         -- MI storage is platform-managed (files auto-grow within the managed reserve), so
         -- grow_file is catalog-disabled on MI (available_mi = 0, ADR-011).
         (N'grow_file',
-         N'Grow data/log file (D1/D2, requires approval)',
+         N'Grow data/log file (D1, requires approval)',
          N'APPROVAL', CONVERT(BIT,0), NULL, CONVERT(BIT,1),
          N'prior file size (MB) captured into before_snapshot; SHRINK back is a SEPARATE approval (never auto)',
          N'-- grow_file: grow @file_name in @database_name to @new_size_mb. Grow-only; prior size captured.
@@ -333,6 +336,26 @@ SET @after_snapshot = N''{"action":"grow_file","file":"'' + @file_name + N''","n
 SET NOCOUNT ON;
 THROW 50099, ''repair_corruption is APPROVAL-only and always pages a human; it must never run on the unattended worker. Route via the approved-execution path.'', 1;',
          N'{"always_page_human": true, "never_auto": true}',
+         CONVERT(BIT,1), CONVERT(BIT,1), CONVERT(BIT,0), CONVERT(BIT,1)),
+
+        -- fix_config_drift (H1): APPROVAL, window-gated. The body is adba.usp_fix_config_drift.
+        (N'fix_config_drift',
+         N'Set MAXDOP, cost threshold, auto-shrink, auto-close and page verify to best practice (H1)',
+         N'APPROVAL', CONVERT(BIT,1), NULL, CONVERT(BIT,1),
+         N'every setting it changes, with the old value, is recorded in before_snapshot',
+         N'-- fix_config_drift: the body is adba.usp_fix_config_drift (what it changes, and the undo record).
+EXEC adba.usp_fix_config_drift @before = @before_snapshot OUTPUT, @after = @after_snapshot OUTPUT;',
+         N'{"cost_threshold": 50, "max_maxdop": 8}',
+         CONVERT(BIT,1), CONVERT(BIT,1), CONVERT(BIT,1), CONVERT(BIT,1)),
+
+        -- remove_crash_dumps (D4): APPROVAL. The body is adba.usp_crash_dumps.
+        (N'remove_crash_dumps',
+         N'Delete SQL Server crash dumps older than 7 days, keeping the newest 2 (D4)',
+         N'APPROVAL', CONVERT(BIT,0), NULL, CONVERT(BIT,0),
+         NULL,
+         N'-- remove_crash_dumps: the body is adba.usp_crash_dumps (what counts as a dump, and what is kept).
+EXEC adba.usp_crash_dumps @remove = 1, @keep_days = 7, @keep_newest = 2, @result = @after_snapshot OUTPUT;',
+         N'{"keep_days": 7, "keep_newest": 2}',
          CONVERT(BIT,1), CONVERT(BIT,1), CONVERT(BIT,0), CONVERT(BIT,1))
       ) AS src ([action_code], [display_name], [tier], [requires_window], [guard_set], [is_reversible],
                 [rollback_capture], [script_template], [default_thresholds],

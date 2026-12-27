@@ -600,8 +600,9 @@ function ConvertTo-aDBAAppSettingsPage {
 
     # Read-only here
     $folder = Get-Cell $server 'backup_folder'; if (-not $folder) { $folder = 'SQL Server''s default backup folder' }
-    & $add ('<h2 id="server">Set on the server</h2><div class="panel"><p style="margin-top:0">These decide where files and links go, so they are changed on the server, with scripts/Set-aDBAConfig.ps1, and only shown here.</p><dl class="kv"><dt>Backups go to</dt><dd>' + (ConvertTo-Text $folder) +
-        '</dd><dt>Emailed links open</dt><dd>' + (ConvertTo-Text (Get-Cell $server 'link_address')) + '</dd></dl></div>')
+    & $add ('<h2 id="server">Set on the server</h2><div class="panel"><p style="margin-top:0">These decide where files and links go and which jobs may run, so they are changed on the server, with scripts/Set-aDBAConfig.ps1, and only shown here.</p><dl class="kv"><dt>Backups go to</dt><dd>' + (ConvertTo-Text $folder) +
+        '</dd><dt>Emailed links open</dt><dd>' + (ConvertTo-Text (Get-Cell $server 'link_address')) +
+        '</dd><dt>Agent jobs aDBA may start again after a failure</dt><dd>' + $(if (Get-Cell $server 'retry_jobs') { 'Its own, and: ' + (ConvertTo-Text (Get-Cell $server 'retry_jobs')) } else { 'Only its own' }) + '</dd></dl></div>')
     return Get-AppPage -App $App -Active 'Settings' -Title 'Settings' -Body $h.ToString()
 }
 

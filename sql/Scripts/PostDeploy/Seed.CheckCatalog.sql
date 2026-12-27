@@ -11,7 +11,7 @@
   adba.check_meta carrying aDBA's product semantics (canon ref/domain, severity, escalation
   tier, adaptive flag + metric, linked remediation action).
 
-  RESERVED NEGATIVE check_id RANGE: shipped aDBA checks use NEGATIVE check_ids (-101..-135)
+  RESERVED NEGATIVE check_id RANGE: shipped aDBA checks use NEGATIVE check_ids (-101..-137)
   so a future SQLWATCH re-vendor — or an operator authoring positive-id checks — never
   collides. dbo.sqlwatch_config_check.check_id is an IDENTITY whose after-insert trigger
   trg_sqlwatch_config_check_negative_id BLOCKS manual negative inserts (it is a guard against
@@ -146,8 +146,10 @@ GO
     (-116, N'aDBA G1 Agent job failures', 10, NULL, N'>=1',
         N'SELECT @output = COUNT(*) FROM msdb.dbo.sysjobhistory h
           WHERE h.step_id = 0 AND h.run_status = 0
+            AND NOT EXISTS (SELECT 1 FROM msdb.dbo.sysjobhistory later
+                            WHERE later.job_id = h.job_id AND later.step_id = 0 AND later.instance_id > h.instance_id)
             AND msdb.dbo.agent_datetime(h.run_date, h.run_time) > DATEADD(HOUR, -24, GETDATE());',
-        N'G1: agent-job failures (outcome rows) in last 24h. msdb job history. Any fail.'),
+        N'G1: jobs whose last run failed, in the last 24h. msdb job history. Clears when the job next succeeds.'),
     (-117, N'aDBA G2 Long-running / hung jobs', 5, N'>=0.5', N'>=1',
         N'EXEC adba.usp_metric_check @metric_key = N''job_run_duration_s'', @lookback_minutes = 0, @output = @output OUTPUT;',
         N'G2: longest currently-running job (s) vs its baseline (HIGH bad). sysjobactivity.'),
@@ -156,8 +158,10 @@ GO
         N'SELECT @output =
             (CASE WHEN (SELECT value_in_use FROM sys.configurations WHERE name = ''max degree of parallelism'') = 0 THEN 1 ELSE 0 END)
           + (CASE WHEN (SELECT value_in_use FROM sys.configurations WHERE name = ''cost threshold for parallelism'') = 5 THEN 1 ELSE 0 END)
-          + (SELECT COUNT(*) FROM sys.databases WHERE database_id > 4 AND (is_auto_shrink_on = 1 OR is_auto_close_on = 1))
-          + (SELECT COUNT(*) FROM sys.databases WHERE database_id > 4 AND page_verify_option_desc <> N''CHECKSUM'');',
+          + (SELECT COUNT(CASE WHEN d.is_auto_shrink_on = 1 OR d.is_auto_close_on = 1 THEN 1 END)
+                  + COUNT(CASE WHEN d.page_verify_option_desc <> N''CHECKSUM'' THEN 1 END)
+             FROM sys.databases d JOIN adba.vw_user_database u ON u.database_id = d.database_id
+             WHERE d.state_desc = N''ONLINE'' AND d.is_read_only = 0 AND u.is_secondary = 0);',
         N'H1: count of best-practice deviations (MAXDOP=0, cost-threshold=5, auto-shrink/close, non-CHECKSUM page verify).'),
     -- =========================== DOMAIN J: stats/index (ADAPTIVE) ===============
     -- J1 (-119) and J2 (-120) are now per-DB FAN-OUT templates (Section 1b) — they are no
@@ -194,41 +198,36 @@ GO
           BEGIN TRY
             IF CONVERT(int, SERVERPROPERTY(''EngineEdition'')) IN (1,2,3,4)
             BEGIN
-              DECLARE @force int;
-              EXEC sys.sp_executesql
-                N''SELECT @f = MAX(CASE WHEN TRY_CONVERT(int, CONVERT(nvarchar(16), value_data)) = 1 THEN 1 ELSE 0 END)
-                   FROM sys.dm_server_registry
-                   WHERE registry_key LIKE N''''%SuperSocketNetLib%'''' AND value_name = N''''ForceEncryption'''''',
-                N''@f int OUTPUT'', @f = @force OUTPUT;
-              SET @output = CASE WHEN ISNULL(@force, 0) = 1 THEN 0 ELSE 1 END;
+              DECLARE @force bit;
+              EXEC adba.usp_network_encryption @force_encryption = @force OUTPUT;
+              SET @output = CASE WHEN @force = 0 THEN 1 ELSE 0 END;
             END;
           END TRY
           BEGIN CATCH
-            SET @output = 0; -- fail-quiet: e.g. no VIEW SERVER STATE, or the DMV unavailable on this host.
+            SET @output = 0; -- fail-quiet: e.g. no VIEW SERVER STATE, or the settings cannot be read on this host.
           END CATCH;',
-        N'K2: Force Encryption not enabled (sys.dm_server_registry SuperSocketNetLib). PaaS/MI returns OK (platform-enforced TLS).'),
+        N'K2: Force Encryption not enabled (adba.usp_network_encryption: registry on Windows, mssql.conf on Linux). PaaS/MI returns OK (platform-enforced TLS).'),
     (-124, N'aDBA K3 Self-signed TLS certificate in use', 1440, NULL, N'>=1',
         N'SET @output = 0;
           BEGIN TRY
             IF CONVERT(int, SERVERPROPERTY(''EngineEdition'')) IN (1,2,3,4)
             BEGIN
-              DECLARE @thumb nvarchar(256);
-              EXEC sys.sp_executesql
-                N''SELECT @t = MAX(CONVERT(nvarchar(256), value_data))
-                   FROM sys.dm_server_registry
-                   WHERE registry_key LIKE N''''%SuperSocketNetLib%'''' AND value_name = N''''Certificate'''''',
-                N''@t nvarchar(256) OUTPUT'', @t = @thumb OUTPUT;
-              SET @output = CASE WHEN NULLIF(LTRIM(RTRIM(ISNULL(@thumb, N''''))), N'''') IS NULL THEN 1 ELSE 0 END;
+              DECLARE @cert bit;
+              EXEC adba.usp_network_encryption @has_certificate = @cert OUTPUT;
+              SET @output = CASE WHEN @cert = 0 THEN 1 ELSE 0 END;
             END;
           END TRY
           BEGIN CATCH
-            SET @output = 0; -- fail-quiet: e.g. no VIEW SERVER STATE, or the DMV unavailable on this host.
+            SET @output = 0; -- fail-quiet: e.g. no VIEW SERVER STATE, or the settings cannot be read on this host.
           END CATCH;',
-        N'K3: no CA-issued certificate configured for TDS (registry Certificate blank via dm_server_registry) -> auto-generated self-signed cert in use.'),
+        N'K3: no CA-issued certificate configured for TDS (adba.usp_network_encryption: registry on Windows, mssql.conf on Linux) -> auto-generated self-signed cert in use.'),
     (-125, N'aDBA K4 Weak authentication mode', 1440, N'>=1', N'>=2',
         N'SET @output = 0;
           BEGIN TRY
-            DECLARE @mixed bit = CASE WHEN CONVERT(int, SERVERPROPERTY(''IsIntegratedSecurityOnly'')) = 0 THEN 1 ELSE 0 END;
+            -- SQL Server on Linux always runs in mixed mode; there is no setting to turn it off.
+            DECLARE @mixed bit = CASE WHEN CONVERT(int, SERVERPROPERTY(''IsIntegratedSecurityOnly'')) = 0
+                                       AND NOT EXISTS (SELECT 1 FROM sys.dm_os_host_info WHERE host_platform = N''Linux'')
+                                      THEN 1 ELSE 0 END;
             DECLARE @sa bit = ISNULL((SELECT CASE WHEN is_disabled = 0 THEN 1 ELSE 0 END
                                       FROM master.sys.sql_logins WHERE principal_id = 1), 0);
             SELECT @output = s.score FROM adba.ufn_auth_mode_score(@mixed, @sa) s;
@@ -236,7 +235,7 @@ GO
           BEGIN CATCH
             SET @output = 0; -- fail-quiet: never breach on an unreadable login catalog.
           END CATCH;',
-        N'K4: weak-auth posture score: +1 mixed-mode authentication, +1 built-in sa principal enabled. SERVERPROPERTY + sys.sql_logins.'),
+        N'K4: weak-auth posture score: +1 mixed-mode authentication (Windows only; Linux has no other mode), +1 built-in sa principal enabled. SERVERPROPERTY + sys.sql_logins.'),
     -- ========= DOMAIN L: modern-features posture (version-gated, ver17+) ==========
     -- ver17-only surfaces live INSIDE nested sp_executesql behind a ProductMajorVersion
     -- gate so the outer batch always compiles: older instances return OK/not-applicable,
@@ -410,7 +409,14 @@ GO
         N'I3: 2 = a replica is disconnected, suspended or not healthy; 1 = partly healthy. 0 without availability groups.'),
     (-135, N'aDBA I4 Availability group lag (seconds)', 5, N'>300', N'>900',
         N'SELECT @output = ISNULL(MAX(lag_seconds), 0) FROM adba.vw_replica_database;',
-        N'I4: how far the slowest secondary copy is behind the primary, in seconds. 0 without availability groups.')
+        N'I4: how far the slowest secondary copy is behind the primary, in seconds. 0 without availability groups.'),
+    -- =========================== crash dumps ======================================
+    (-136, N'aDBA A3 SQL Server crash dumps written', 60, N'>=1', N'>=3',
+        N'DECLARE @n int; EXEC adba.usp_crash_dumps @recent_count = @n OUTPUT; SET @output = @n;',
+        N'A3: crash dumps SQL Server wrote in the last 7 days. Each one is a crash or a serious internal error.'),
+    (-137, N'aDBA D4 Space used by crash dumps (GB)', 720, N'>5', N'>20',
+        N'EXEC adba.usp_crash_dumps @removable_gb = @output OUTPUT;',
+        N'D4: space used by SQL Server crash dumps, in GB. SQL Server never removes them.')
     ) AS c(check_id, check_name, freq, warn, crit, query, descr)
 )
 MERGE [dbo].[sqlwatch_config_check] AS tgt
@@ -517,7 +523,7 @@ GO
         N'Page / consistency errors', N'suspect_pages, errorlog 823/824/825'),
     (-108, 'D1', 'D', N'Critical',  1, N'db_free_space_pct',       N'grow_file',
         N'Out-of-space outage (data/log file)', N'dm_db_file_space_usage / file size'),
-    (-109, 'D2', 'D', N'Critical',  1, N'volume_free_space_pct',   N'grow_file',
+    (-109, 'D2', 'D', N'Critical',  1, N'volume_free_space_pct',   NULL,
         N'Volume full', N'sys.dm_os_volume_stats / Azure Monitor on MI'),
     (-110, 'D3', 'D', N'Warning',   1, N'tempdb_used_bytes',       NULL,
         N'tempdb contention / runaway', N'tempdb usage, waits'),
@@ -535,7 +541,7 @@ GO
         N'Maintenance / ETL not running (job failures)', N'msdb job history'),
     (-117, 'G2', 'G', N'Warning',   1, N'job_run_duration_s',      NULL,
         N'Stuck maintenance (long-running / hung jobs)', N'msdb sysjobactivity'),
-    (-118, 'H1', 'H', N'Warning',   0, NULL,                       NULL,
+    (-118, 'H1', 'H', N'Warning',   0, NULL,                       N'fix_config_drift',
         N'Config drift (MAXDOP, cost threshold, auto-shrink/close, page verify)', N'sys.configurations, DB options'),
     (-119, 'J1', 'J', N'Warning',   1, N'stats_mod_ratio',         N'update_statistics',
         N'Bad cardinality -> slow plans (stale stats)', N'sys.dm_db_stats_properties'),
@@ -549,9 +555,9 @@ GO
     (-122, 'K1', 'K', N'Warning',   0, NULL,                       NULL,
         N'Certificate expiry (server / endpoint-bound)', N'master.sys.certificates'),
     (-123, 'K2', 'K', N'Warning',   0, NULL,                       NULL,
-        N'Force Encryption not enabled (TDS posture)', N'sys.dm_server_registry SuperSocketNetLib'),
+        N'Force Encryption not enabled (TDS posture)', N'sys.dm_server_registry; mssql.conf on Linux'),
     (-124, 'K3', 'K', N'Warning',   0, NULL,                       NULL,
-        N'Self-signed (non-CA) TLS certificate in use', N'sys.dm_server_registry SuperSocketNetLib'),
+        N'Self-signed (non-CA) TLS certificate in use', N'sys.dm_server_registry; mssql.conf on Linux'),
     (-125, 'K4', 'K', N'Warning',   0, NULL,                       NULL,
         N'Weak authentication mode (mixed-mode / sa enabled)', N'SERVERPROPERTY, sys.sql_logins'),
     (-126, 'L1', 'L', N'Info',      0, NULL,                       NULL,
@@ -574,7 +580,12 @@ GO
     (-134, 'I3', 'I', N'Critical',  0, NULL,                       NULL,
         N'An availability group copy is not protected', N'dm_hadr_*_replica_states'),
     (-135, 'I4', 'I', N'Warning',   0, NULL,                       NULL,
-        N'An availability group copy is falling behind', N'dm_hadr_database_replica_states')
+        N'An availability group copy is falling behind', N'dm_hadr_database_replica_states'),
+    -- ---- crash dumps.
+    (-136, 'A3', 'A', N'Critical',  0, NULL,                       NULL,
+        N'SQL Server is crashing or hitting serious internal errors', N'crash dumps in the error log folder'),
+    (-137, 'D4', 'D', N'Warning',   0, NULL,                       N'remove_crash_dumps',
+        N'Old crash dumps are filling the disk', N'crash dumps in the error log folder')
     ) AS m(check_id, canon_ref, domain, severity, is_adaptive, adaptive_metric_key, action_code, detects, signal_source)
     CROSS APPLY adba.ufn_severity_to_tier(m.severity) AS t
     -- Bridge the three fanned-out canon rows (D1/J1/J2) to their expand_by='Database' template
