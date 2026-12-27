@@ -99,7 +99,7 @@ VALUES (CONVERT(varchar(32), SERVERPROPERTY('ServerName')), 'ADBA_NOTIFY',
     if (-not $arrived) { Write-Host (Get-FailedStep) }
     Assert-That $arrived 'the scheduled Notify job delivers an alert by mail and webhook'
     # The sender records each message just after the channel has accepted it.
-    Assert-That (Wait-Until -Seconds 30 { (Invoke-Db "SELECT COUNT(*) FROM adba.outbound_message WHERE exec_status = N'sent' AND subject LIKE N'%C2%'") -ge 2 }) 'and records it as sent'
+    Assert-That (Wait-Until -Seconds 30 { (Invoke-Db "SELECT COUNT(*) FROM adba.outbound_message WHERE exec_status = N'sent' AND subject LIKE N'%windows delivery test%'") -ge 2 }) 'and records it as sent'
 
     # The approvals page in Windows PowerShell 5.1, with Windows authentication.
     $password = [guid]::NewGuid().ToString('N')
