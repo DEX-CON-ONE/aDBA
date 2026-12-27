@@ -594,6 +594,22 @@ EXEC adba.usp_build_digest;
 SET @ok = IIF(EXISTS (SELECT 1 FROM adba.outbound_message WHERE dedup_key LIKE N'%|DIGEST|%' AND body_md LIKE N'%yesterday''s notice%'), 1, 0);
 EXEC #expect @ok, N'a notice raised after yesterday''s digest is in today''s';
 
+-- Metrics without data are counted; a failing channel is never folded into a count.
+BEGIN TRANSACTION;
+DELETE FROM adba.outbound_message;
+DELETE FROM adba.metric_sample;
+INSERT INTO adba.outbound_message (sql_instance, channel, severity, escalation_tier, dedup_key, subject, rendered_payload, exec_status, retry_count, last_error)
+SELECT @inst, c, N'Critical', N'Critical', CONCAT(N'gap', c), N'gap', N'{}', N'pending', 1, N'refused'
+FROM (VALUES (N'EMAIL'), (N'SLACK'), (N'TEAMS'), (N'DISCORD')) ch(c);
+EXEC adba.usp_build_digest;
+SET @ok = IIF(EXISTS (SELECT 1 FROM adba.outbound_message WHERE dedup_key LIKE N'%|DIGEST|%'
+                      AND body_md LIKE N'%more baselines in the last two days%'
+                      AND (LEN(body_md) - LEN(REPLACE(body_md, N'No data for baseline ', N''))) / LEN(N'No data for baseline.') = 2
+                      AND body_md LIKE N'%EMAIL: 1 message%' AND body_md LIKE N'%SLACK: 1 message%'
+                      AND body_md LIKE N'%TEAMS: 1 message%' AND body_md LIKE N'%DISCORD: 1 message%'), 1, 0);
+ROLLBACK TRANSACTION;
+EXEC #expect @ok, N'the morning report counts metrics without data, and names every failing channel';
+
 -- Reports: sent once, at the hour and on the day in the settings.
 DELETE FROM adba.outbound_message;
 DELETE FROM adba.change_request;
