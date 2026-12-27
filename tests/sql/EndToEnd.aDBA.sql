@@ -125,7 +125,7 @@ EXEC #expect @ok, N'one run clears the log backup alert';
 
 -- Once the chain exists, the next overdue log backup is a log backup only.
 UPDATE msdb.dbo.backupset SET backup_start_date = DATEADD(HOUR, -5, backup_start_date), backup_finish_date = DATEADD(HOUR, -5, backup_finish_date)
-WHERE database_name = N'aDBA_e2e_full';
+WHERE database_name = N'aDBA_e2e_full' AND type = 'L';
 EXEC #check 'B2', @s OUTPUT;
 EXEC #cycle;
 SET @ok = IIF(dbo.e2e_backups(N'aDBA_e2e_full', 'L') = 2 AND dbo.e2e_backups(N'aDBA_e2e_full', 'D') = 1, 1, 0);
@@ -148,6 +148,8 @@ EXEC #expect @ok, N'the full backup alert clears';
 EXEC adba.usp_run_backup N'aDBA_e2e_simple', N'FULL';
 SET @ok = IIF(dbo.e2e_backups(N'aDBA_e2e_simple', 'D') = 1, 1, 0);
 EXEC #expect @ok, N'a second full within the hour is skipped';
+UPDATE msdb.dbo.backupset SET backup_start_date = DATEADD(HOUR, -2, backup_start_date), backup_finish_date = DATEADD(HOUR, -2, backup_finish_date)
+WHERE database_name = N'aDBA_e2e_full' AND type = 'D';
 UPDATE adba.config SET config_value = N'999999999' WHERE config_key = N'backup_min_free_mb';
 SET @err = 0;
 BEGIN TRY EXEC adba.usp_run_backup N'aDBA_e2e_full', N'FULL'; END TRY BEGIN CATCH SET @err = ERROR_NUMBER(); END CATCH;
@@ -233,7 +235,7 @@ CREATE DATABASE aDBA_e2e_recent; ALTER DATABASE aDBA_e2e_recent SET RECOVERY SIM
 EXEC adba.usp_run_backup N'aDBA_e2e_ahead', N'FULL';
 EXEC adba.usp_run_backup N'aDBA_e2e_recent', N'FULL';
 UPDATE msdb.dbo.backupset SET backup_start_date = DATEADD(HOUR, -x.h, backup_start_date), backup_finish_date = DATEADD(HOUR, -x.h, backup_finish_date)
-FROM msdb.dbo.backupset b JOIN (VALUES (N'aDBA_e2e_ahead', 23), (N'aDBA_e2e_theirs', 19), (N'aDBA_e2e_recent', 6)) x(db, h) ON x.db = b.database_name;
+FROM msdb.dbo.backupset b JOIN (VALUES (N'aDBA_e2e_ahead', 23), (N'aDBA_e2e_theirs', 19), (N'aDBA_e2e_recent', 1)) x(db, h) ON x.db = b.database_name;
 EXEC #check 'B1', @s OUTPUT;
 SET @ok = IIF(@s = 'OK', 1, 0);
 EXEC #expect @ok, N'a 23 hour old backup is still inside the 25 hour limit (B1)';
@@ -245,6 +247,13 @@ SET @ok = IIF(dbo.e2e_backups(N'aDBA_e2e_ahead', 'D') = 2 AND dbo.e2e_backups(N'
 EXEC #expect @ok, N'a backup that would pass the limit before the next window is taken now, once; a recent one is not';
 SET @ok = IIF(dbo.e2e_backups(N'aDBA_e2e_theirs', 'D') = 1, 1, 0);
 EXEC #expect @ok, N'a healthy database that another job backs up is left to that job';
+-- Backed up by hand in the evening: under half the limit, but too old before the next window.
+DECLARE @evening INT = (SELECT CASE WHEN w.is_open = 1 THEN 11 ELSE 6 END FROM adba.ufn_window_resolve(DATEADD(HOUR, -6, SYSDATETIME()), NULL, N'instance') w);
+UPDATE msdb.dbo.backupset SET backup_start_date = DATEADD(HOUR, 1 - @evening, backup_start_date), backup_finish_date = DATEADD(HOUR, 1 - @evening, backup_finish_date)
+WHERE database_name = N'aDBA_e2e_recent';
+EXEC #cycle; EXEC #cycle;
+SET @ok = IIF(dbo.e2e_backups(N'aDBA_e2e_recent', 'D') = 2, 1, 0);
+EXEC #expect @ok, N'an evening backup does not leave a gap before the next window';
 ALTER DATABASE aDBA_e2e_theirs SET READ_ONLY;
 
 -- Asked for just before the window opens, and put off: it must run when the window opens.
