@@ -68,6 +68,12 @@ param(
     # there is no proxy, because a visitor could then send any address.
     [string]$ClientAddressHeader,
 
+    # Refuse every connection that does not come from this machine. For a reverse proxy on this
+    # machine that passes on the host name the visitor used (Tailscale serve, Caddy): the listener
+    # answers only to the name in -Prefix, so it then has to be http://+:8615/, which other
+    # machines can reach too.
+    [switch]$LocalProxyOnly,
+
     # No longer used: the app has its own health page.
     [string]$ReportUrl,
 
@@ -222,6 +228,12 @@ function Set-SessionCookie {
     if ($baseUrlIsHttps -or $Request.IsSecureConnection) { $cookie += '; Secure' }
     if ($Clear) { $cookie += '; Max-Age=0' }
     $Response.Headers.Add('Set-Cookie', $cookie)
+}
+
+function Test-aDBALocalAddress {
+    param([Parameter(Mandatory = $true)][System.Net.IPAddress]$Address)
+    if ($Address.IsIPv4MappedToIPv6) { $Address = $Address.MapToIPv4() }
+    return [System.Net.IPAddress]::IsLoopback($Address)
 }
 
 function Get-DecisionStatusCode {
@@ -692,7 +704,7 @@ $listener = [System.Net.HttpListener]::new()
 $listener.Prefixes.Add($Prefix)
 $listener.Start()
 Write-Host "aDBA is running. Open $Prefix (Ctrl-C to stop)"
-if ($Prefix -notmatch '^(?i)(https://|http://(localhost|127\.0\.0\.1|\[::1\])[:/])' -and -not $baseUrlIsHttps) {
+if (-not $LocalProxyOnly -and $Prefix -notmatch '^(?i)(https://|http://(localhost|127\.0\.0\.1|\[::1\])[:/])' -and -not $baseUrlIsHttps) {
     Write-Warning 'This page can be reached from other machines without https, so passwords and links cross the network in clear text. Put a TLS reverse proxy in front and set approval.baseUrl to its https address.'
 }
 if (@(Get-aDBAApprover -Path $approverFile).Count -eq 0) {
@@ -710,6 +722,10 @@ try {
             $res.Headers.Add('Referrer-Policy', 'no-referrer')   # a link's address holds its token
             $res.Headers.Add('Content-Security-Policy',
                 "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+            if ($LocalProxyOnly -and -not (Test-aDBALocalAddress -Address $ctx.Request.RemoteEndPoint.Address)) {
+                Write-MessagePage -Response $res -Status 403 -Title 'Not allowed' -Message 'Open aDBA at its https address.' -NoBackLink
+                continue
+            }
             Invoke-Route -Request $ctx.Request -Response $res
         }
         catch {

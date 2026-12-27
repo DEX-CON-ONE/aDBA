@@ -187,12 +187,13 @@ BEGIN
     BEGIN CATCH
         -- A failed backup raises two errors and T-SQL sees only the last one, "BACKUP DATABASE is
         -- terminating abnormally". The first, with the cause, is in the SQL Server error log.
-        DECLARE @cause NVARCHAR (1000) = NULL;
+        -- It is found by the file's name alone, because Windows may write the folder differently.
+        DECLARE @cause NVARCHAR (1000) = NULL, @name NVARCHAR (4000) = STUFF(@file, 1, LEN(@dest) + 1, N'');
         SET @msg = ERROR_MESSAGE();
         IF XACT_STATE() <> -1
         BEGIN TRY
             CREATE TABLE #log (log_date DATETIME, process_info NVARCHAR (100), line NVARCHAR (MAX));
-            INSERT INTO #log EXEC sys.xp_readerrorlog 0, 1, @file, NULL, @since, NULL;
+            INSERT INTO #log EXEC sys.xp_readerrorlog 0, 1, @name, NULL, @since, NULL;
             SELECT TOP (1) @cause = LEFT(line, 1000) FROM #log
             ORDER BY CASE WHEN line LIKE N'%perating system error%' THEN 0 ELSE 1 END, log_date;
         END TRY

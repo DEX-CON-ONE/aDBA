@@ -162,6 +162,7 @@ UPDATE adba.config SET config_value = N'/no/such/folder/' WHERE config_key = N'b
 SET @r = N'';
 BEGIN TRY EXEC adba.usp_run_backup N'aDBA_e2e_full', N'LOG'; END TRY BEGIN CATCH SET @r = ERROR_MESSAGE(); END CATCH;
 UPDATE adba.config SET config_value = @dir WHERE config_key = N'backup_destination';
+PRINT @r;
 SET @ok = IIF(@r LIKE N'%perating system error%', 1, 0);
 EXEC #expect @ok, N'a failed backup says why';
 UPDATE msdb.dbo.backupset SET backup_start_date = DATEADD(HOUR, -2, backup_start_date), backup_finish_date = DATEADD(HOUR, -2, backup_finish_date)
