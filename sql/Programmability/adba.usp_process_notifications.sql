@@ -42,6 +42,18 @@ BEGIN
     DECLARE @quiet BIT = CASE WHEN EXISTS (SELECT 1 FROM adba.ufn_window_resolve(CONVERT(DATETIME2 (0), SYSDATETIME()), NULL, N'instance')
                                            WHERE quiet_window_id IS NOT NULL) THEN 1 ELSE 0 END;
 
+    -- How approved changes turned out. A fault here must not hold back alerts.
+    IF @debug = 0
+    BEGIN TRY
+        EXEC adba.usp_change_notices;
+    END TRY
+    BEGIN CATCH
+        DECLARE @notice_error NVARCHAR (MAX) = ERROR_MESSAGE();
+        IF XACT_STATE() = -1 THROW;
+        EXEC dbo.usp_sqlwatch_internal_log @proc_id = @@PROCID, @process_stage = 'ADBA-CHANGE-NOTICES',
+             @process_message = @notice_error, @process_message_type = 'ERROR';
+    END CATCH;
+
     WHILE @processed < @max_items
     BEGIN
         ---------------------------------------------------------------------
@@ -174,7 +186,7 @@ BEGIN
             END;
 
             DECLARE @display NVARCHAR (200) =
-                (SELECT display_name FROM adba.action_catalog WHERE action_code = @action_code);
+                (SELECT title FROM adba.ufn_action_title(@action_code));
 
             -- Token-substitution (textual replace only — never executed).
             DECLARE @subject NVARCHAR (400) = @subject_tpl;
@@ -192,6 +204,8 @@ BEGIN
                 (N'{{SEVERITY}}',  @severity),
                 (N'{{CHECK}}',     ISNULL(@canon_ref, N'')),
                 (N'{{ACTION}}',    ISNULL(@display, ISNULL(@action_code, N''))),
+                (N'{{TITLE}}',     COALESCE(JSON_VALUE(@exec, N'$.params.title'), @summary, @display, N'aDBA notification')),
+                (N'{{TIME}}',      CONVERT(NVARCHAR(16), SYSDATETIME(), 120)),
                 (N'{{SUMMARY}}',   ISNULL(@summary, ISNULL(@display, N'aDBA notification'))),
                 (N'{{TRIGGER}}',   ISNULL(@trigger_ref, N'')),
                 (N'{{WHAT}}',      ISNULL(@display, ISNULL(@action_code, N''))),

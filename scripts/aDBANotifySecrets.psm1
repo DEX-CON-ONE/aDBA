@@ -68,6 +68,7 @@ function Get-aDBANotifySecrets {
     }
 
     $smtpNode     = if ($fileCfg -and $fileCfg.PSObject.Properties['smtp'])     { $fileCfg.smtp }     else { $null }
+    $graphNode    = if ($fileCfg -and $fileCfg.PSObject.Properties['graph'])    { $fileCfg.graph }    else { $null }
     $webhookNode  = if ($fileCfg -and $fileCfg.PSObject.Properties['webhooks']) { $fileCfg.webhooks } else { $null }
     $sqlNode      = if ($fileCfg -and $fileCfg.PSObject.Properties['sql'])      { $fileCfg.sql }      else { $null }
     $hmacNode     = if ($fileCfg -and $fileCfg.PSObject.Properties['hmac'])     { $fileCfg.hmac }     else { $null }
@@ -89,6 +90,14 @@ function Get-aDBANotifySecrets {
             To     = Resolve-Value 'ADBA_NOTIFY_SMTP_TO'     (NodeVal $smtpNode 'to')
             User   = Resolve-Value 'ADBA_NOTIFY_SMTP_USER'   (NodeVal $smtpNode 'user')
             Pass   = Resolve-Value 'ADBA_NOTIFY_SMTP_PASS'   (NodeVal $smtpNode 'pass')
+        }
+        # Microsoft 365 without SMTP. Used for email instead of smtp.host when tenantId is set.
+        Graph = [ordered]@{
+            TenantId     = Resolve-Value 'ADBA_NOTIFY_GRAPH_TENANT_ID'     (NodeVal $graphNode 'tenantId')
+            ClientId     = Resolve-Value 'ADBA_NOTIFY_GRAPH_CLIENT_ID'     (NodeVal $graphNode 'clientId')
+            ClientSecret = Resolve-Value 'ADBA_NOTIFY_GRAPH_CLIENT_SECRET' (NodeVal $graphNode 'clientSecret')
+            LoginUrl     = Resolve-Value 'ADBA_NOTIFY_GRAPH_LOGIN_URL'     (NodeVal $graphNode 'loginUrl') 'https://login.microsoftonline.com'
+            ApiUrl       = Resolve-Value 'ADBA_NOTIFY_GRAPH_API_URL'       (NodeVal $graphNode 'apiUrl')   'https://graph.microsoft.com'
         }
         Webhooks = [ordered]@{
             Teams   = Resolve-Value 'ADBA_NOTIFY_WEBHOOK_TEAMS'   (NodeVal $webhookNode 'teams')
@@ -114,6 +123,13 @@ function Get-aDBANotifySecrets {
     return $secrets
 }
 
+# Email can go through Microsoft 365 or an SMTP server. True when either is set up.
+function Test-aDBAEmailConfigured {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [hashtable]$Secrets)
+    return -not ([string]::IsNullOrWhiteSpace($Secrets.Graph.TenantId) -and [string]::IsNullOrWhiteSpace($Secrets.Smtp.Host))
+}
+
 # Map a logical channel name to its configured webhook URL (or $null if absent).
 function Get-aDBAChannelWebhook {
     [CmdletBinding()]
@@ -130,4 +146,4 @@ function Get-aDBAChannelWebhook {
     }
 }
 
-Export-ModuleMember -Function Get-aDBANotifySecrets, Get-aDBAChannelWebhook
+Export-ModuleMember -Function Get-aDBANotifySecrets, Test-aDBAEmailConfigured, Get-aDBAChannelWebhook

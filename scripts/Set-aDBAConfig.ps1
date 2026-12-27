@@ -76,7 +76,7 @@
     Remediation posture: detect_only | approval | auto_within_windows.
 
 .EXAMPLE
-    ./scripts/Set-aDBAConfig.ps1 -SqlInstance 'HOST\INSTANCE' -Key 'job_digest_daily_time' -Value '0630'
+    ./scripts/Set-aDBAConfig.ps1 -SqlInstance 'HOST\INSTANCE' -Key 'morning_email_hour' -Value '6'
 
 .EXAMPLE
     ./scripts/Set-aDBAConfig.ps1 -SqlInstance 'HOST\INSTANCE' -PinMetric 'os.memory.page_life_expectancy' -Warn 1500 -Crit 600

@@ -12,7 +12,7 @@
          substitutes the live URLs into the row's {{APPROVE_URL}} / {{DENY_URL}} / {{ACK_URL}}
          placeholders.
       3. Posts the rendered_payload to the channel:
-            EMAIL   -> SMTP (smtp4dev for the demo)
+            EMAIL   -> Microsoft 365 (Graph) when set up, otherwise SMTP (smtp4dev for the demo)
             TEAMS   -> Power Automate Workflows webhook (Adaptive Card)
             SLACK   -> incoming webhook (Block Kit)
             DISCORD -> incoming webhook (embed)
@@ -127,16 +127,54 @@ function Invoke-aDBAQuery {
     finally { $conn.Dispose() }
 }
 
+# --- Email through Microsoft 365: an app sign-in, then one HTTPS call. ---------------------
+$script:GraphToken = $null
+
+function Get-GraphToken {
+    $g = $secrets.Graph
+    if ($script:GraphToken -and $script:GraphToken.Expires -gt [datetime]::UtcNow) { return $script:GraphToken.Value }
+    if ([string]::IsNullOrWhiteSpace($g.ClientId) -or [string]::IsNullOrWhiteSpace($g.ClientSecret)) {
+        throw "Microsoft 365 email needs tenantId, clientId and clientSecret in the local secret store ('graph')."
+    }
+    $reply = Invoke-RestMethod -Method Post -TimeoutSec 30 -ContentType 'application/x-www-form-urlencoded' `
+        -Uri "$(([string]$g.LoginUrl).TrimEnd('/'))/$([uri]::EscapeDataString([string]$g.TenantId))/oauth2/v2.0/token" -Body @{
+            grant_type = 'client_credentials'; client_id = $g.ClientId; client_secret = $g.ClientSecret
+            scope = 'https://graph.microsoft.com/.default'
+        }
+    # Renewed five minutes early, so a token never runs out on the way.
+    $script:GraphToken = @{ Value = [string]$reply.access_token; Expires = [datetime]::UtcNow.AddSeconds([int]$reply.expires_in - 300) }
+    return $script:GraphToken.Value
+}
+
+function Send-GraphMail {
+    param([string]$Subject, [string]$Html)
+    $to = @(([string]$secrets.Smtp.To) -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ } |
+        ForEach-Object { @{ emailAddress = @{ address = $_ } } })
+    if ($to.Count -eq 0) { throw 'No address to send to: set smtp.to in the local secret store.' }
+    $body = @{ message = @{ subject = $Subject; body = @{ contentType = 'HTML'; content = $Html }; toRecipients = $to }; saveToSentItems = $false } |
+        ConvertTo-Json -Depth 6 -Compress
+    $uri = "$(([string]$secrets.Graph.ApiUrl).TrimEnd('/'))/v1.0/users/$([uri]::EscapeDataString([string]$secrets.Smtp.From))/sendMail"
+    # As bytes: Windows PowerShell would send a string as Latin-1.
+    try {
+        Invoke-RestMethod -Method Post -Uri $uri -TimeoutSec 30 -ContentType 'application/json; charset=utf-8' `
+            -Headers @{ Authorization = "Bearer $(Get-GraphToken)" } -Body ([Text.Encoding]::UTF8.GetBytes($body)) | Out-Null
+    }
+    catch { $script:GraphToken = $null; throw }   # the permission may just have been changed
+}
+
 # --- Channel posters. Each returns $true on success, throws on a hard failure. -----------
 function Send-EmailRow {
     param([string]$Payload)
-    if ([string]::IsNullOrWhiteSpace($secrets.Smtp.Host)) {
-        return @{ Status = 'skipped'; Error = 'SMTP host not configured in local secret store' }
+    if (-not (Test-aDBAEmailConfigured -Secrets $secrets)) {
+        return @{ Status = 'skipped'; Error = 'Email is not configured in local secret store' }
     }
     $obj = $Payload | ConvertFrom-Json
+    # Only this machine knows the address of the app, so reports arrive with a placeholder.
+    $obj.html = ([string]$obj.html).Replace('{{APP_URL}}', ([string]$secrets.ApprovalBaseUrl).TrimEnd('/'))
+    if (-not [string]::IsNullOrWhiteSpace($secrets.Graph.TenantId)) { Send-GraphMail -Subject $obj.subject -Html $obj.html; return @{ Status = 'sent'; Error = $null } }
     $mail = [System.Net.Mail.MailMessage]::new()
     $mail.From = [System.Net.Mail.MailAddress]::new($secrets.Smtp.From)
-    $mail.To.Add($secrets.Smtp.To)
+    $mail.To.Add(([string]$secrets.Smtp.To).Replace(';', ','))
     $mail.Subject = $obj.subject
     $mail.Body = $obj.html
     $mail.IsBodyHtml = $true
@@ -225,7 +263,7 @@ function Send-aDBATestMessage {
     $body = "This is a test message from aDBA. If you can read it, this channel works."
     $ok = 0; $bad = 0
     foreach ($channel in 'EMAIL', 'TEAMS', 'SLACK', 'DISCORD', 'PAGER') {
-        $configured = if ($channel -eq 'EMAIL') { $secrets.Smtp.Host } else { Get-aDBAChannelWebhook -Secrets $secrets -Channel $channel }
+        $configured = if ($channel -eq 'EMAIL') { if (Test-aDBAEmailConfigured -Secrets $secrets) { 'yes' } } else { Get-aDBAChannelWebhook -Secrets $secrets -Channel $channel }
         if ([string]::IsNullOrWhiteSpace($configured)) { Write-Host "  [skip] $channel - not configured"; continue }
         try {
             $payload = [string](Invoke-aDBAQuery -Query @'
@@ -356,7 +394,7 @@ EXEC adba.usp_notify_sender_heartbeat;
             # for a row that cannot post would rotate the approval token for nothing.
             $chanU = $channel.ToUpperInvariant()
             $notConfigured = switch ($chanU) {
-                'EMAIL' { [string]::IsNullOrWhiteSpace($secrets.Smtp.Host) }
+                'EMAIL' { -not (Test-aDBAEmailConfigured -Secrets $secrets) }
                 default { [string]::IsNullOrWhiteSpace((Get-aDBAChannelWebhook -Secrets $secrets -Channel $chanU)) }
             }
             if ($notConfigured) {

@@ -3,7 +3,7 @@ FakeNotifyServer.psm1 -- a mail server and a webhook on this machine, for tests.
 
 One listener thread accepts mail on one port and HTTP posts on another, both on the loopback
 address. Everything received is added to .Received as { Kind; Body }: Kind is 'mail', or the
-path that was posted to. A post to /down gets a 500, like a broken webhook.
+path that was posted to; a post also has its Auth header. A post to /down gets a 500, like a broken webhook.
 #>
 Set-StrictMode -Version Latest
 
@@ -48,11 +48,17 @@ function Start-FakeNotifyServer {
                     $client = $http.AcceptTcpClient(); $client.ReceiveTimeout = 3000
                     $reader = [System.IO.StreamReader]::new($client.GetStream(), [System.Text.Encoding]::Latin1)
                     $path = ($reader.ReadLine() -split ' ')[1]; $length = 0
-                    while ($line = $reader.ReadLine()) { if ($line -match '^Content-Length:\s*(\d+)') { $length = [int]$Matches[1] } }
+                    $auth = ''
+                    while ($line = $reader.ReadLine()) {
+                        if ($line -match '^Content-Length:\s*(\d+)') { $length = [int]$Matches[1] }
+                        elseif ($line -match '^Authorization:\s*(.+)$') { $auth = $Matches[1] }
+                    }
                     $buffer = [char[]]::new($length); [void]$reader.ReadBlock($buffer, 0, $length)
                     $status = if ($path -eq '/down') { '500 Internal Server Error' } else { '200 OK' }
-                    $received.Enqueue([pscustomobject]@{ Kind = $path; Body = [string]::new($buffer) })
-                    $reply = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
+                    $received.Enqueue([pscustomobject]@{ Kind = $path; Body = [string]::new($buffer); Auth = $auth })
+                    # Enough of Microsoft's sign-in for the sender to get a token.
+                    $answer = if ($path -like '*/oauth2/v2.0/token') { '{"token_type":"Bearer","expires_in":3599,"access_token":"fake-token"}' } else { '' }
+                    $reply = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status`r`nContent-Type: application/json`r`nContent-Length: $($answer.Length)`r`nConnection: close`r`n`r`n$answer")
                     $client.GetStream().Write($reply, 0, $reply.Length)
                     $client.Dispose()
                 }
