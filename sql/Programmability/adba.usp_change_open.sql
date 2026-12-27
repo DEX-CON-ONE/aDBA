@@ -73,7 +73,6 @@ BEGIN
                      WHEN N'PERFORMANCE_IMPACTING' THEN N'Uses extra CPU, memory or disk while it runs.'
                      WHEN N'CONDITIONAL' THEN N'The effect on users depends on the size of the object.'
                      ELSE N'Can block or interrupt users while it runs.' END,
-                CASE WHEN @is_reversible = 1 THEN N' It can be undone.' ELSE N' It cannot be undone.' END,
                 CASE WHEN @requires_window = 1 THEN N' It runs only in a maintenance window.' END),
          CASE WHEN @is_reversible = 1 THEN @rollback END, @incident_id, @approval_id, @window_id,
          CASE WHEN @needs_approval = 0 THEN SYSUTCDATETIME() END, @context, @requested_by, @reason);

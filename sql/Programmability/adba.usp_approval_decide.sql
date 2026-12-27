@@ -2,7 +2,7 @@
 -- adba.usp_approval_decide — validate a magic-link token-hash and flip the decision.
 -- =============================================================================
 -- The DB side of the magic-link round-trip (ADR-008). The tiny external endpoint
--- (scripts/Start-aDBAApprovalEndpoint.ps1) receives a token, recomputes its HASH with
+-- (scripts/Start-aDBAApp.ps1) receives a token, recomputes its HASH with
 -- the server-side HMAC key from its LOCAL secret store, and calls THIS proc with the
 -- HASH ONLY (never the raw token — ADR-010: the secret never reaches the DB). This proc:
 --   * matches the hash to a PENDING, single-use, not-expired adba.approval row,

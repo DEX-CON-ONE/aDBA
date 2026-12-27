@@ -36,6 +36,19 @@ try {
         It 'refuses a name that could be mistaken for markup' {
             { Set-aDBAApproverPassword -Path $file -Name '<b>' -Password (ConvertTo-TestSecret $good) } | Should Throw
         }
+        It 'gives nobody the admin role unless asked, and changes it without a new password' {
+            Get-aDBAApproverRole -Path $file -Name 'asmith' | Should Be 'approver'
+            Set-aDBAApproverRole -Path $file -Name 'asmith' -Role 'admin'
+            Get-aDBAApproverRole -Path $file -Name 'asmith' | Should Be 'admin'
+            Get-SignInStatus -Name 'asmith' -Secret $good | Should Be 'ok'
+            Set-aDBAApproverRole -Path $file -Name 'asmith' -Role 'approver'
+        }
+        It 'treats an unknown person, or a role it does not know, as an approver at most' {
+            [string](Get-aDBAApproverRole -Path $file -Name 'nobody') | Should Not Be 'admin'
+            $odd = "$file.odd"
+            (Get-Content -LiteralPath $file -Raw) -replace '"role":\s*"approver"', '"role": "ADMINISTRATOR"' | Set-Content -LiteralPath $odd
+            try { Get-aDBAApproverRole -Path $odd -Name 'asmith' | Should Not Be 'admin' } finally { Remove-Item -LiteralPath $odd }
+        }
         It 'treats a damaged file as an error, not as no accounts' {
             $broken = "$file.broken"
             Set-Content -LiteralPath $broken -Value '{'

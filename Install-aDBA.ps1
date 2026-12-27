@@ -676,16 +676,9 @@ function Set-aDBARemediationPosture {
     $modeDescription = 'Global remediation posture: detect_only | approval | auto_within_windows (managed by Install-aDBA.ps1 / Set-aDBAConfig.ps1).'
 
     if ($DetectionOnly) {
-        $flipped = @(Invoke-aDBAQuery -Query "SELECT action_code FROM adba.action_catalog WHERE tier = N'SAFE_AUTO' AND enabled = 1")
-        if ($PSCmdlet.ShouldProcess("$SqlInstance/$Database", "Disable $($flipped.Count) enabled SAFE_AUTO action(s) in adba.action_catalog (detection-only posture)")) {
-            [void](Invoke-aDBANonQuery -Query "UPDATE adba.action_catalog SET enabled = 0, modified_utc = SYSUTCDATETIME(), modified_by = SUSER_SNAME() WHERE tier = N'SAFE_AUTO' AND enabled = 1")
-            if ($flipped.Count -gt 0) {
-                Write-Host ("    disabled SAFE_AUTO actions: {0}" -f (($flipped | ForEach-Object { $_.action_code }) -join ', '))
-            } else {
-                Write-Host "    no enabled SAFE_AUTO actions found (already detection-only)"
-            }
+        if ($PSCmdlet.ShouldProcess("$SqlInstance/$Database", 'Switch every automatic fix off (detection-only posture)')) {
+            [void](Invoke-aDBANonQuery -Query "EXEC adba.usp_set_remediation_mode @mode = N'detect_only';")
         }
-        Set-aDBAConfig -Key 'remediation_mode' -Value 'detect_only' -Description $modeDescription
         Write-Host @"
 REMEDIATION POSTURE: detect_only
   aDBA will DETECT and ALERT only. All 7 SAFE_AUTO actions are disabled in
@@ -1097,6 +1090,9 @@ $firstTick
    - See remediations:  SELECT TOP 50 * FROM [$Database].adba.remediation_audit ORDER BY audit_id DESC;
    - Adaptive checks (PLE, waits, regression...) mature over ~14 days of baselines;
      the static checks (backups, corruption, config drift...) report immediately.
+ Open the app:          ./scripts/Set-aDBAApprover.ps1 -Name <you> -Role admin      (once, asks for a password)
+                        ./scripts/Start-aDBAApp.ps1 -SqlInstance '$SqlInstance'
+                        then http://localhost:8615/ : health, changes, activity and settings
  Verify the install:    ./tools/Verify-Install.ps1 -SqlInstance '$SqlInstance' [-SqlCredential ...]
  See / change config:   ./scripts/Get-aDBAConfig.ps1 -SqlInstance '$SqlInstance'
  Current posture:       $Posture (see above)

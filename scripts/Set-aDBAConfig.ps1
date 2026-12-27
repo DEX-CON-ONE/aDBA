@@ -241,12 +241,7 @@ UPDATE adba.baseline_metric
     'Route' {
         $state = if ($RouteEnabled) { 'Enable' } else { 'Disable' }
         if ($PSCmdlet.ShouldProcess($target, "$state notification route $Tier -> $Channel")) {
-            $n = Invoke-CfgNonQuery -SqlParameters @{ e = [int]$RouteEnabled; t = $Tier; c = $Channel } -Query @'
-UPDATE adba.notification_route
-   SET enabled = @e
- WHERE escalation_tier = @t AND channel = @c;
-'@
-            if ($n -eq 0) { throw "No route exists for tier '$Tier' channel '$Channel' — list them with: ./scripts/Get-aDBAConfig.ps1 -SqlInstance '$SqlInstance' -Show routes" }
+            Invoke-CfgNonQuery -SqlParameters @{ e = [int]$RouteEnabled; t = $Tier; c = $Channel } -Query 'EXEC adba.usp_set_route @escalation_tier = @t, @channel = @c, @enabled = @e;' | Out-Null
             Write-Host "Route $Tier -> $Channel is now $(if ($RouteEnabled) { 'ENABLED' } else { 'DISABLED' })" -ForegroundColor Green
         }
     }
@@ -269,28 +264,15 @@ UPDATE adba.maintenance_window
     }
 
     'Mode' {
-        # The canonical shipped SAFE_AUTO set (sql/Scripts/PostDeploy/Seed.RemediationEngine.sql).
-        # The posture ladder only ever touches these seven rows, so an operator's custom
-        # APPROVAL-tier actions are never promoted/demoted by accident.
-        $safeAutoActions = @('update_statistics', 'cycle_errorlog', 'run_backup', 'run_checkdb', 'retry_job', 'clear_single_plan', 'kill_blocker')
-        $sqlParams = @{}
-        $markers = for ($i = 0; $i -lt $safeAutoActions.Count; $i++) {
-            $sqlParams["a$i"] = $safeAutoActions[$i]
-            "@a$i"
+        # The same procedure as the app's Settings page and the installer.
+        function Set-RemediationMode {
+            Invoke-CfgNonQuery -SqlParameters @{ m = $RemediationMode } -Query 'EXEC adba.usp_set_remediation_mode @mode = @m;' | Out-Null
         }
-        $inList = $markers -join ', '
-
-        $modeDescription = 'Global remediation posture: detect_only | approval | auto_within_windows (managed by Install-aDBA.ps1 / Set-aDBAConfig.ps1).'
 
         switch ($RemediationMode) {
             'detect_only' {
                 if ($PSCmdlet.ShouldProcess($target, 'Set remediation posture: detect_only (disable all shipped SAFE_AUTO actions)')) {
-                    [void](Invoke-CfgNonQuery -SqlParameters $sqlParams -Query @"
-UPDATE adba.action_catalog
-   SET enabled = 0, modified_utc = SYSUTCDATETIME(), modified_by = SUSER_SNAME()
- WHERE action_code IN ($inList) AND tier = N'SAFE_AUTO';
-"@)
-                    Set-ConfigKeyValue -ConfigKey 'remediation_mode' -ConfigValue 'detect_only' -Description $modeDescription
+                    Set-RemediationMode
                     Write-Host @"
 REMEDIATION POSTURE: detect_only
   aDBA will DETECT and ALERT only. All 7 SAFE_AUTO actions are disabled in
@@ -303,12 +285,7 @@ REMEDIATION POSTURE: detect_only
             }
             'approval' {
                 if ($PSCmdlet.ShouldProcess($target, 'Set remediation posture: approval (every fix requires a human click)')) {
-                    [void](Invoke-CfgNonQuery -SqlParameters $sqlParams -Query @"
-UPDATE adba.action_catalog
-   SET enabled = 1, tier = N'APPROVAL', modified_utc = SYSUTCDATETIME(), modified_by = SUSER_SNAME()
- WHERE action_code IN ($inList);
-"@)
-                    Set-ConfigKeyValue -ConfigKey 'remediation_mode' -ConfigValue 'approval' -Description $modeDescription
+                    Set-RemediationMode
                     Write-Host @"
 REMEDIATION POSTURE: approval
   Every proposed fix (including the 7 shipped safe actions) opens an approval;
@@ -323,12 +300,7 @@ REMEDIATION POSTURE: approval
                     Write-Warning "adba.config 'backup_destination' is not set — the run_backup action will fail (error 50013) until you set it: ./scripts/Set-aDBAConfig.ps1 -SqlInstance '$SqlInstance' -Key backup_destination -Value 'X:\Backups'"
                 }
                 if ($PSCmdlet.ShouldProcess($target, 'Set remediation posture: auto_within_windows (restore shipped SAFE_AUTO behaviour)')) {
-                    [void](Invoke-CfgNonQuery -SqlParameters $sqlParams -Query @"
-UPDATE adba.action_catalog
-   SET enabled = 1, tier = N'SAFE_AUTO', modified_utc = SYSUTCDATETIME(), modified_by = SUSER_SNAME()
- WHERE action_code IN ($inList);
-"@)
-                    Set-ConfigKeyValue -ConfigKey 'remediation_mode' -ConfigValue 'auto_within_windows' -Description $modeDescription
+                    Set-RemediationMode
                     Write-Host @"
 REMEDIATION POSTURE: auto_within_windows
   SAFE_AUTO fixes run automatically — window-gated ones (update_statistics,

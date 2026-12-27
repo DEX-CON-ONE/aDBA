@@ -1,11 +1,12 @@
 <#
 .SYNOPSIS
-    Publishes a disposable aDBA database and starts the approval endpoint for the browser tests.
+    Publishes a disposable aDBA database and starts the app for the browser tests.
 
 .DESCRIPTION
     Test use only. Expects a built DACPAC in sql/bin/Release, and in -RunDir the throwaway files
     sa-password.txt, approver-password.txt and notify.secrets.json. Replaces -Database if it
-    exists. Adds one approver, 'browser-tester', and leaves the endpoint running in the
+    exists. Adds an admin, 'browser-tester', and an approver, 'browser-approver', with
+    the same password, and leaves the app running in the
     background; its output goes to endpoint.log and endpoint.err in -RunDir.
 #>
 [CmdletBinding()]
@@ -39,9 +40,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Publishing the test database failed.' }
 
 $approvers = Join-Path $RunDir 'approvers.json'
 $approverPassword = (Get-Content -LiteralPath (Join-Path $RunDir 'approver-password.txt') -Raw).Trim()
-Set-aDBAApproverPassword -Path $approvers -Name 'browser-tester' -Password ([System.Net.NetworkCredential]::new('', $approverPassword).SecurePassword)
+foreach ($person in @(@('browser-tester', 'admin'), @('browser-approver', 'approver'))) {
+    Set-aDBAApproverPassword -Path $approvers -Name $person[0] -Role $person[1] -Password ([System.Net.NetworkCredential]::new('', $approverPassword).SecurePassword)
+}
 
-# The endpoint gets the adba_approver role and nothing else, as in a real install.
+# The app's login gets the rights Start-aDBAApp.ps1 names and nothing else, as in a real install.
 $endpointPassword = 'aA1!' + [guid]::NewGuid().ToString('N')
 Set-Content -LiteralPath (Join-Path $RunDir 'endpoint-password.txt') -Value $endpointPassword
 $login = 'aDBA_test_endpoint'
@@ -49,13 +52,21 @@ Invoke-aDBASqlNonQuery -SqlInstance $SqlInstance -SqlCredential $credential -Dat
 IF SUSER_ID(N'$login') IS NOT NULL DROP LOGIN [$login];
 CREATE LOGIN [$login] WITH PASSWORD = N'$endpointPassword';
 CREATE USER [$login] FOR LOGIN [$login];
+ALTER ROLE adba_reader ADD MEMBER [$login];
 ALTER ROLE adba_approver ADD MEMBER [$login];
+ALTER ROLE adba_operator ADD MEMBER [$login];
+USE master;
+GRANT VIEW SERVER STATE TO [$login];
+USE msdb;
+DROP USER IF EXISTS [$login];
+CREATE USER [$login] FOR LOGIN [$login];
+GRANT SELECT ON dbo.backupset TO [$login];
 "@ | Out-Null
 
 # The child reads the password from the file, so it never appears on a command line.
 $start = @'
 $pw = [System.Net.NetworkCredential]::new('', (Get-Content -LiteralPath '{0}/endpoint-password.txt' -Raw).Trim()).SecurePassword
-& '{1}/Start-aDBAApprovalEndpoint.ps1' -Prefix 'http://localhost:{2}/' -SqlInstance '{3}' -Database '{4}' `
+& '{1}/Start-aDBAApp.ps1' -Prefix 'http://localhost:{2}/' -SqlInstance '{3}' -Database '{4}' `
     -SqlCredential ([pscredential]::new('{5}', $pw)) -ConfigPath '{0}/notify.secrets.json' -ApproverPath '{0}/approvers.json'
 '@ -f $RunDir, $scripts, $Port, $SqlInstance, $Database, $login
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($start))

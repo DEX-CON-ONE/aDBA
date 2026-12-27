@@ -1,9 +1,9 @@
 ﻿<#
 ApprovalPortal.Tests.ps1
 
-LOCAL-ONLY Pester smoke tests for scripts/aDBAApprovalPortal.psm1. No DB
+LOCAL-ONLY Pester smoke tests for scripts/aDBAApprovalPortal.psm1 and the Changes page. No DB
 connection, no HTTP listener — pure module function tests plus a static AST parse-only
-check of Start-aDBAApprovalEndpoint.ps1 (mirrors Install-aDBA.JobSteps.Tests.ps1's
+check of Start-aDBAApp.ps1 (mirrors Install-aDBA.JobSteps.Tests.ps1's
 convention: written against the Pester 3.4.0 that ships with Windows, so 'Should Be' /
 'Should Not' rather than 'Should -Be').
 
@@ -15,6 +15,7 @@ convention: written against the Pester 3.4.0 that ships with Windows, so 'Should
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $modulePath = Join-Path $repoRoot 'scripts/aDBAApprovalPortal.psm1'
 Import-Module $modulePath -Force
+Import-Module (Join-Path $repoRoot 'scripts/aDBAAppPages.psm1') -Force
 
 function New-FakeApprovalTable {
     <# Builds a DataTable shaped like the pending-approvals query result, for
@@ -26,7 +27,8 @@ function New-FakeApprovalTable {
         'waiting_minutes', 'incident_summary', 'incident_severity', 'incident_opened',
         'display_name', 'tier', 'is_reversible', 'rollback_capture', 'requires_window',
         'service_impact', 'change_class', 'trigger_ref', 'params_json',
-        'prior_runs', 'prior_last_outcome', 'prior_last_utc', 'must_wait'
+        'prior_runs', 'prior_last_outcome', 'prior_last_utc', 'must_wait',
+        'change_id', 'context_json', 'risk_summary', 'requested_by', 'request_reason', 'target_ref', 'guard_results'
     )) {
         [void]$dt.Columns.Add($col)
     }
@@ -54,9 +56,20 @@ function New-FakeApprovalTable {
     $row['prior_last_outcome'] = 'success'
     $row['prior_last_utc'] = '2026-06-01 03:00:00'
     $row['must_wait'] = $true
+    $row['requested_by'] = 'approver:bjones'
+    $row['request_reason'] = '<script>alert(1)</script>'
+    $row['context_json'] = '{"program_name":"<i>App</i>"}'
+    $row['guard_results'] = '[{"guard":"app_allowlist","passed":0}]'
     $row['next_window_utc'] = [datetime]'2026-07-07T01:00:00'
     $dt.Rows.Add($row)
     return , $dt
+}
+
+function Get-ChangesPage {
+    param($Pending, [string]$User = 'asmith')
+    $none = [System.Data.DataTable]::new()
+    $app = @{ User = $User; IsAdmin = $false; CanChange = $true; Nonce = 'shared-nonce'; Pending = $Pending.Rows.Count; Message = $null; Error = $null }
+    return ConvertTo-aDBAAppChangesPage -App $app -Pending $Pending -Changes ([pscustomobject]@{ Scheduled = $none; Planned = $none; Closed = $none })
 }
 
 Describe 'ConvertFrom-aDBAPortalForm' {
@@ -111,13 +124,13 @@ Describe 'Nonce lifecycle' {
 Describe 'Rendering safety (XSS encoding)' {
     $fakeTable = New-FakeApprovalTable
 
-    It 'list page encodes a script-tag summary and does not contain the raw string' {
-        $html = ConvertTo-aDBAPortalListPage -Rows $fakeTable -SqlInstance 'HOST\INST' -Database 'aDBA' -Nonce 'n1' -Approver 'asmith'
+    It 'list page encodes a script-tag reason and does not contain the raw string' {
+        $html = Get-ChangesPage -Pending $fakeTable
         $html | Should Not Match '<script>alert\(1\)</script>'
         $html | Should Match '&lt;script&gt;alert\(1\)&lt;/script&gt;'
     }
     It 'list page encodes a hostile trigger_ref and does not contain the raw payload' {
-        $html = ConvertTo-aDBAPortalListPage -Rows $fakeTable -SqlInstance 'HOST\INST' -Database 'aDBA' -Nonce 'n1' -Approver 'asmith'
+        $html = Get-ChangesPage -Pending $fakeTable
         $html | Should Not Match '"><img src=x onerror=alert\(1\)>'
         $html | Should Match '&quot;&gt;&lt;img'
     }
@@ -129,14 +142,14 @@ Describe 'Rendering safety (XSS encoding)' {
 
 Describe 'List page content contract' {
     $fakeTable = New-FakeApprovalTable
-    $html = ConvertTo-aDBAPortalListPage -Rows $fakeTable -SqlInstance 'HOST\INST' -Database 'aDBA' -Nonce 'shared-nonce' -Approver 'a<b'
+    $html = Get-ChangesPage -Pending $fakeTable -User 'a<b'
 
     It 'names the signed-in approver, encoded, and offers sign-out' {
         $html | Should Match 'Signed in as <strong>a&lt;b</strong>'
         $html | Should Match 'action="/signout"'
     }
     It 'says when an approved fix would run' {
-        $html | Should Match 'it waits for the next maintenance window, which opens at <strong>2026-07-07 01:00 UTC'
+        $html | Should Match 'it waits for the next maintenance window, which opens at <strong>7 Jul 2026 01:00 UTC'
     }
     It 'contains no token-looking placeholder or query-string token' {
         $html | Should Not Match '\{\{APPROVE_URL\}\}'
@@ -157,8 +170,8 @@ Describe 'Empty state' {
     It 'renders a friendly empty state' {
         $emptyTable = New-FakeApprovalTable
         $emptyTable.Rows.Clear()
-        $html = ConvertTo-aDBAPortalListPage -Rows $emptyTable -SqlInstance 'HOST\INST' -Database 'aDBA' -Nonce 'n3' -Approver 'asmith'
-        $html | Should Match 'Nothing is waiting on a human decision'
+        $html = Get-ChangesPage -Pending $emptyTable
+        $html | Should Match 'Nothing is waiting for a decision'
     }
 }
 
@@ -175,9 +188,10 @@ Describe 'Confirm page decision copy' {
         $html | Should Match '<form method="post"><button'
         $html | Should Not Match 'type="hidden"'
     }
-    It 'deny states incident closure' {
+    It 'deny says that nothing runs and asks for a reason' {
         $html = ConvertTo-aDBAPortalConfirmPage -Row $fakeTable.Rows[0] -Decision 'deny' -Nonce 'n5'
-        $html | Should Match 'rejected and incident #7 closed'
+        $html | Should Match 'closed and nothing runs'
+        $html | Should Match 'name="note"'
     }
 }
 
@@ -190,8 +204,8 @@ Describe 'Result page mapping' {
     }
 }
 
-Describe 'Start-aDBAApprovalEndpoint.ps1 static safety (AST parse-only, no execution)' {
-    $endpointPath = Join-Path $repoRoot 'scripts/Start-aDBAApprovalEndpoint.ps1'
+Describe 'Start-aDBAApp.ps1 static safety (AST parse-only, no execution)' {
+    $endpointPath = Join-Path $repoRoot 'scripts/Start-aDBAApp.ps1'
     $tokens = $null
     $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($endpointPath, [ref]$tokens, [ref]$errors)
@@ -213,10 +227,12 @@ Describe 'Start-aDBAApprovalEndpoint.ps1 static safety (AST parse-only, no execu
         $violations.Count | Should Be 0
     }
 
-    It 'checks the session before any approvals route' {
+    It 'checks the session before any page of the app' {
         $endpointText = Get-Content -LiteralPath $endpointPath -Raw
         $endpointText.IndexOf('Get-aDBAApproverSession') | Should BeGreaterThan 0
-        $endpointText.IndexOf("'GET /approvals' {") | Should BeGreaterThan $endpointText.IndexOf('Get-aDBAApproverSession')
+        foreach ($call in 'Invoke-AppGet -', 'Invoke-AppPost -') {
+            $endpointText.LastIndexOf($call) | Should BeGreaterThan $endpointText.IndexOf('Get-aDBAApproverSession')
+        }
     }
 }
 

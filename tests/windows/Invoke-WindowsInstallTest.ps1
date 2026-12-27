@@ -115,7 +115,7 @@ EXEC adba.usp_remediation_dispatch N'index_rebuild', @i, N'chk:windows-page', N'
 SELECT @id;
 '@
     $page = 'http://localhost:8615'
-    $endpoint = Start-Process -FilePath 'powershell.exe' -PassThru -NoNewWindow -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$DeployPath\Start-aDBAApprovalEndpoint.ps1", '-SqlInstance', $SqlInstance, '-ConfigPath', $secretFile, '-ApproverPath', $approvers, '-ClientAddressHeader', 'X-Forwarded-For'
+    $endpoint = Start-Process -FilePath 'powershell.exe' -PassThru -NoNewWindow -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$DeployPath\Start-aDBAApp.ps1", '-SqlInstance', $SqlInstance, '-ConfigPath', $secretFile, '-ApproverPath', $approvers, '-ClientAddressHeader', 'X-Forwarded-For'
     try {
         Assert-That (Wait-Until -Seconds 60 { try { (Invoke-WebRequest "$page/healthz").StatusCode -eq 200 } catch { $false } }) 'the approvals page starts in Windows PowerShell 5.1'
         $wrong = Invoke-WebRequest "$page/signin" -Method Post -Body @{ name = 'asmith'; password = 'wrong' } -SkipHttpErrorCheck
@@ -123,8 +123,13 @@ SELECT @id;
         $guess = @{ Uri = "$page/signin"; Method = 'Post'; Headers = @{ 'X-Forwarded-For' = '10.0.0.7, 10.9.9.9' }; Body = @{ name = 'asmith'; password = 'wrong' }; SkipHttpErrorCheck = $true }
         1..5 | ForEach-Object { Invoke-WebRequest @guess | Out-Null }
         Assert-That ((Invoke-WebRequest @guess).StatusCode -eq 429) 'and locks an address behind a proxy after five wrong passwords'
-        $list = Invoke-WebRequest "$page/signin" -Method Post -Body @{ name = 'asmith'; password = $password } -SessionVariable session
-        Assert-That ($list.Content -match 'name="nonce" value="([^"]+)"') 'but signs an approver in from another address'
+        $landing = Invoke-WebRequest "$page/signin" -Method Post -Body @{ name = 'asmith'; password = $password } -SessionVariable session
+        Assert-That ($landing.Content -match 'Health score') 'signs an approver in from another address and shows the health page'
+        foreach ($path in 'activity', 'settings', 'changes/new', 'changes/new?action=index_rebuild') {
+            Assert-That ((Invoke-WebRequest "$page/$path" -WebSession $session -SkipHttpErrorCheck).StatusCode -eq 200) "and shows /$path"
+        }
+        $list = Invoke-WebRequest "$page/changes" -WebSession $session
+        Assert-That ($list.Content -match 'name="nonce" value="([^"]+)"') 'and the changes page'
         Invoke-WebRequest "$page/approvals/decide" -Method Post -WebSession $session -Body @{ approval_id = $approvalId; decision = 'deny'; confirm = '1'; nonce = $Matches[1] } | Out-Null
         Assert-That ((Invoke-Db "SELECT CONCAT(status, N' ', approver) FROM adba.approval WHERE approval_id = $approvalId") -eq 'rejected approver:asmith') 'and records who decided'
     }

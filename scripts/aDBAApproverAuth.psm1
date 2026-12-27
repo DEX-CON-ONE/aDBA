@@ -1,12 +1,17 @@
 <#
 .SYNOPSIS
-    Sign-in for the aDBA approvals page: named approvers, password checks and sessions.
+    Sign-in for the aDBA app: named people, their roles, password checks and sessions.
 
 .DESCRIPTION
     Approvers are named accounts in a LOCAL file (approvers.json beside this module, or the
     path given), written by Set-aDBAApprover.ps1. Like every other aDBA secret they are never
     held in the database or the repository (ADR-010). Only a salted PBKDF2-SHA256 hash of each
     password is stored.
+
+    Each person has a role, read from the file at every request, so a change counts at once:
+      approver  sees everything, decides, requests and cancels changes
+      admin     also changes settings and accepts risks
+    An account from before roles existed is an approver.
 
     Sessions live in the memory of the approval endpoint. Restarting it signs everyone out.
 
@@ -128,14 +133,16 @@ function Save-ApproverList {
 function Set-aDBAApproverPassword {
     <#
     .SYNOPSIS
-        Adds an approver, or changes an existing approver's password.
+        Adds an approver, or changes an existing approver's password. Without -Role an existing
+        person keeps theirs, and a new one is an approver.
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         # Recorded as the approver of each decision, so it is limited to plain characters.
         [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._@\\-]{0,63}$')][string]$Name,
-        [Parameter(Mandatory = $true)][securestring]$Password
+        [Parameter(Mandatory = $true)][securestring]$Password,
+        [ValidateSet('approver', 'admin')][string]$Role
     )
     $secret = [System.Net.NetworkCredential]::new('', $Password).Password
     if ($secret.Length -lt $script:MinPasswordLength) {
@@ -146,8 +153,13 @@ function Set-aDBAApproverPassword {
     $salt = [byte[]]::new(16)
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
     try { $rng.GetBytes($salt) } finally { $rng.Dispose() }
+    # Not assigned to $Role: a parameter with ValidateSet refuses the empty value along the way.
+    $newRole = $Role
+    if (-not $newRole) { $newRole = Get-aDBAApproverRole -Path $Path -Name $Name }
+    if (-not $newRole) { $newRole = 'approver' }
     $entry = [pscustomobject][ordered]@{
         name       = $Name
+        role       = $newRole
         iterations = $script:Pbkdf2Iterations
         salt       = [Convert]::ToBase64String($salt)
         hash       = [Convert]::ToBase64String((Get-PasswordHashByte -Secret $secret -Salt $salt -Iterations $script:Pbkdf2Iterations))
@@ -155,6 +167,40 @@ function Set-aDBAApproverPassword {
     }
     $others = @(Get-aDBAApprover -Path $Path | Where-Object { $_.name -ne $Name })
     Save-ApproverList -Path $Path -Approvers ($others + $entry)
+}
+
+function Get-aDBAApproverRole {
+    <#
+    .SYNOPSIS
+        Returns 'admin' or 'approver', or $null when there is no such person.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Name)
+    $account = Get-aDBAApprover -Path $Path | Where-Object { $_.name -eq $Name } | Select-Object -First 1
+    if (-not $account) { return $null }
+    if ($account.PSObject.Properties['role'] -and $account.role -eq 'admin') { return 'admin' }
+    return 'approver'
+}
+
+function Set-aDBAApproverRole {
+    <#
+    .SYNOPSIS
+        Changes a person's role and keeps their password.
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][ValidateSet('approver', 'admin')][string]$Role
+    )
+    $all = @(Get-aDBAApprover -Path $Path)
+    $account = $all | Where-Object { $_.name -eq $Name } | Select-Object -First 1
+    if (-not $account) { throw "There is no approver named '$Name'." }
+    if ($PSCmdlet.ShouldProcess($Path, "Make '$Name' $Role")) {
+        $account | Add-Member -NotePropertyName role -NotePropertyValue $Role -Force
+        Save-ApproverList -Path $Path -Approvers $all
+    }
 }
 
 function Remove-aDBAApprover {
@@ -299,4 +345,5 @@ function Remove-aDBAApproverSession {
 }
 
 Export-ModuleMember -Function Get-aDBAApproverPath, Get-aDBAApprover, Set-aDBAApproverPassword, Remove-aDBAApprover,
+    Get-aDBAApproverRole, Set-aDBAApproverRole,
     Get-aDBAClientAddress, Test-aDBAApproverSignIn, New-aDBAApproverSession, Get-aDBAApproverSession, Remove-aDBAApproverSession
