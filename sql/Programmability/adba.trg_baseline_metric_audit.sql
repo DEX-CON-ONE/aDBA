@@ -22,6 +22,6 @@ BEGIN
         (N'enabled', CONVERT(NVARCHAR (4000), d.[enabled]), CONVERT(NVARCHAR (4000), i.[enabled]))
     ) v (column_name, old_value, new_value)
     WHERE EXISTS (SELECT v.old_value EXCEPT SELECT v.new_value)
-      AND NOT (d.[metric_key] IS NULL AND @actor = N'aDBA publish');
+      AND NOT (d.[metric_key] IS NULL AND @actor = N'aDBA publish' AND IS_ROLEMEMBER(N'db_owner') = 1);
 END;
 GO

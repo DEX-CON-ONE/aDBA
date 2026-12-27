@@ -83,6 +83,46 @@ BEGIN
     JOIN @lapsed l ON TRY_CONVERT(BIGINT, JSON_VALUE(l.action_exec, N'$.change_id')) = cr.change_id
     WHERE cr.state = N'scheduled';
 
+    -- A run that was cut short (SQL Server restarted, the job was stopped) leaves its item marked
+    -- PROCESSING. Every worker holds this lock shared while it runs, so whoever gets it exclusively
+    -- knows that no other worker is running and that such an item is dead.
+    DECLARE @lock INT;
+    DECLARE @dead TABLE (sql_instance VARCHAR (32), action_exec NVARCHAR (MAX));
+    EXEC @lock = sys.sp_getapplock @Resource = N'adba.usp_remediation_worker', @LockMode = N'Exclusive', @LockOwner = N'Session', @LockTimeout = 0;
+    IF @lock >= 0
+    BEGIN
+        UPDATE q
+        SET exec_status = 'FAILED', exec_time_end = SYSDATETIME()
+        OUTPUT inserted.sql_instance, CONVERT(NVARCHAR(MAX), inserted.action_exec) INTO @dead (sql_instance, action_exec)
+        FROM dbo.sqlwatch_meta_action_queue q
+        WHERE q.action_exec_type = 'ADBA_REMEDIATE' AND q.exec_status = 'PROCESSING' AND ISJSON(q.action_exec) = 1;
+
+        INSERT INTO adba.remediation_audit
+            (sql_instance, action_code, tier, trigger_ref, approval_id, outcome, error_text, actor, completed_utc, change_id)
+        SELECT d.sql_instance, JSON_VALUE(d.action_exec, N'$.action_code'),
+               CASE WHEN JSON_VALUE(d.action_exec, N'$.approval_id') IS NULL THEN N'SAFE_AUTO' ELSE N'APPROVAL' END,
+               JSON_VALUE(d.action_exec, N'$.trigger_ref'), TRY_CONVERT(BIGINT, JSON_VALUE(d.action_exec, N'$.approval_id')),
+               N'failed', N'cut short: SQL Server or the worker job stopped while it ran', N'system', SYSUTCDATETIME(),
+               TRY_CONVERT(BIGINT, JSON_VALUE(d.action_exec, N'$.change_id'))
+        FROM @dead d WHERE JSON_VALUE(d.action_exec, N'$.action_code') IS NOT NULL;
+
+        -- The same for a change whose queue item is gone. New ones are left alone for a few minutes.
+        UPDATE cr
+        SET state = N'failed', closed_outcome = N'failed', closed_by = N'system', closed_utc = SYSUTCDATETIME(),
+            closed_note = CASE cr.state WHEN N'implementing' THEN N'Cut short: SQL Server or the worker job stopped while it ran. Check the target before you ask for it again.'
+                                        ELSE N'Its place in the queue was lost, so it did not run.' END,
+            modified_utc = SYSUTCDATETIME()
+        FROM adba.change_request cr
+        WHERE cr.state IN (N'scheduled', N'implementing')
+          AND (EXISTS (SELECT 1 FROM @dead d WHERE TRY_CONVERT(BIGINT, JSON_VALUE(d.action_exec, N'$.change_id')) = cr.change_id)
+               OR (cr.modified_utc < DATEADD(MINUTE, -10, SYSUTCDATETIME())
+                   AND NOT EXISTS (SELECT 1 FROM dbo.sqlwatch_meta_action_queue q
+                                   WHERE q.action_exec_type = 'ADBA_REMEDIATE' AND (q.exec_status IS NULL OR q.exec_status IN ('PROCESSING', 'RETRYING'))
+                                     AND TRY_CONVERT(BIGINT, CASE WHEN ISJSON(q.action_exec) = 1 THEN JSON_VALUE(q.action_exec, N'$.change_id') END) = cr.change_id)));
+        EXEC sys.sp_releaseapplock @Resource = N'adba.usp_remediation_worker', @LockOwner = N'Session';
+    END;
+    EXEC @lock = sys.sp_getapplock @Resource = N'adba.usp_remediation_worker', @LockMode = N'Shared', @LockOwner = N'Session', @LockTimeout = 60000;
+
     -- Whatever expired the approval, its change ends here.
     UPDATE cr
     SET state = N'cancelled', closed_outcome = N'cancelled', closed_by = N'system', closed_utc = SYSUTCDATETIME(),
@@ -274,6 +314,7 @@ BEGIN
         SET @processed = @processed + 1;
     END;
 
+    IF @lock >= 0 EXEC sys.sp_releaseapplock @Resource = N'adba.usp_remediation_worker', @LockOwner = N'Session';
     RETURN @processed;
 END;
 GO

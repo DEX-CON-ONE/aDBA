@@ -222,8 +222,8 @@ BEGIN
                 WHERE ra.sql_instance = @sql_instance
                   AND (ra.trigger_ref = @trigger_ref
                        OR LEFT(ra.trigger_ref, LEN(@trigger_ref) + 1) = @trigger_ref + N':')
-                  AND ra.started_utc > DATEADD(MINUTE, -@cycle_min, SYSUTCDATETIME())
-                ORDER BY ra.started_utc DESC, ra.audit_id DESC;
+                  AND ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(MINUTE, -@cycle_min, SYSUTCDATETIME())
+                ORDER BY ISNULL(ra.completed_utc, ra.started_utc) DESC, ra.audit_id DESC;
 
                 IF @mod_outcome = N'success'
                 BEGIN

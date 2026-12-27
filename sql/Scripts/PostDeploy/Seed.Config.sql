@@ -52,6 +52,7 @@ USING (VALUES
         -- An alert that could not be sent within this time is closed and reported in one summary.
         (N'notify_max_age_minutes',          N'240',          N'int',    N'Minutes an unsent alert stays current; older ones are closed and sent as one summary per channel.', 0),
         (N'outbound_retention_days',         N'90',           N'int',    N'Days sent and closed notifications are kept (adba.usp_housekeeping).', 0),
+        (N'change_retention_days',           N'730',          N'int',    N'Days finished changes are kept (adba.usp_housekeeping). 0 = never delete.', 0),
         (N'metric_sample_retention_days',    N'35',           N'int',    N'Days metric samples are kept; must cover the longest baseline window (28 days).', 0),
         -- run_backup limits (adba.usp_run_backup / adba.usp_backup_cleanup).
         (N'backup_retention_days',           N'7',            N'int',    N'Days aDBA keeps its OWN backups; the newest good full before that is kept too. 0 = never delete.', 0),

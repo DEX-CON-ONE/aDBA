@@ -28,6 +28,7 @@ Import-Module (Join-Path $PSScriptRoot 'aDBAReportHtml.psm1')
 # generics gotcha (never New-Object for generic collections).
 $script:NonceStore = [System.Collections.Generic.Dictionary[string, datetime]]::new()
 $script:NonceStoreCap = 500
+$script:NonceContextCap = 50   # for one session, so that one person cannot use up everybody's
 $script:NonceTtlMinutes = 60
 
 function Get-PortalHtmlText {
@@ -107,6 +108,10 @@ function New-aDBAPortalNonce {
 
     Remove-aDBAPortalExpiredNonce
 
+    $own = @($script:NonceStore.GetEnumerator() | Where-Object { $_.Key.StartsWith("$Context|", [StringComparison]::Ordinal) })
+    if ($own.Count -ge $script:NonceContextCap) {
+        foreach ($entry in @($own | Sort-Object -Property Value | Select-Object -First ($own.Count - $script:NonceContextCap + 1))) { [void]$script:NonceStore.Remove($entry.Key) }
+    }
     if ($script:NonceStore.Count -ge $script:NonceStoreCap) {
         # Evict oldest-expiry entries until there is room for the new one.
         $toEvict = $script:NonceStore.Count - $script:NonceStoreCap + 1
@@ -236,8 +241,8 @@ SELECT
     requires_window   = ac.requires_window,
     service_impact    = ac.service_impact,
     change_class      = ac.change_class,
-    trigger_ref       = q.trigger_ref,
-    params_json       = q.params_json,
+    trigger_ref       = COALESCE(cr.trigger_ref, q.trigger_ref),
+    params_json       = COALESCE(cr.params, q.params_json),
     prior_runs        = h.prior_runs,
     prior_last_outcome = h.last_outcome,
     prior_last_utc    = h.last_utc,
@@ -251,15 +256,16 @@ SELECT
     target_ref        = cr.target_ref,
     guard_results     = g.guard_results
 FROM adba.approval a
-OUTER APPLY (SELECT TOP (1) c.change_id, c.context, c.risk_summary, c.requested_by, c.request_reason, c.target_ref
+OUTER APPLY (SELECT TOP (1) c.change_id, c.context, c.risk_summary, c.requested_by, c.request_reason, c.target_ref, c.trigger_ref,
+                    params = CASE WHEN ISJSON(c.params) = 1 THEN c.params END
              FROM adba.change_request c WHERE c.approval_id = a.approval_id ORDER BY c.change_id DESC) cr
 OUTER APPLY (SELECT TOP (1) ga.guard_results FROM adba.remediation_audit ga
              WHERE ga.change_id = cr.change_id AND ga.guard_results IS NOT NULL ORDER BY ga.audit_id) g
 LEFT JOIN adba.incident i        ON i.incident_id = a.incident_id
 LEFT JOIN adba.action_catalog ac ON ac.action_code = a.action_code
 OUTER APPLY (
-    -- The dispatcher persisted the exact detected target on the ADBA_NOTIFY descriptor;
-    -- same recovery usp_approval_decide itself uses (adba.usp_approval_decide.sql:132-139).
+    -- Requests raised before change records existed have their target only on the ADBA_NOTIFY
+    -- item; adba.usp_approval_decide reads it from the same two places.
     SELECT TOP (1)
         trigger_ref = JSON_VALUE(mq.action_exec, N'$.trigger_ref'),
         params_json = JSON_QUERY(mq.action_exec, N'$.params')
@@ -277,9 +283,9 @@ OUTER APPLY (
     CROSS JOIN (SELECT mx_utc = MAX(ra2.started_utc)
                 FROM adba.remediation_audit ra2
                 WHERE ra2.action_code = a.action_code AND ra2.completed_utc IS NOT NULL AND ra2.outcome <> N'blocked'
-                  AND (q.trigger_ref IS NULL OR ra2.trigger_ref = q.trigger_ref)) mx
+                  AND (COALESCE(cr.trigger_ref, q.trigger_ref) IS NULL OR ra2.trigger_ref = COALESCE(cr.trigger_ref, q.trigger_ref))) mx
     WHERE ra.action_code = a.action_code AND ra.completed_utc IS NOT NULL AND ra.outcome <> N'blocked'
-      AND (q.trigger_ref IS NULL OR ra.trigger_ref = q.trigger_ref)
+      AND (COALESCE(cr.trigger_ref, q.trigger_ref) IS NULL OR ra.trigger_ref = COALESCE(cr.trigger_ref, q.trigger_ref))
 ) h
 -- When an approval would run: the same rule the worker applies, on the descriptor
 -- adba.usp_approval_decide would queue.

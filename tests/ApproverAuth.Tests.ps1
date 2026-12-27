@@ -74,6 +74,11 @@ try {
             Get-SignInStatus -Name 'asmith' -Secret $good -From '10.0.0.66' | Should Be 'locked'
             Get-SignInStatus -Name 'asmith' -Secret $good -From '10.0.0.1' | Should Be 'ok'
         }
+        It 'counts one IPv6 network as one address' {
+            1..5 | ForEach-Object { [void](Get-SignInStatus -Name 'asmith' -Secret 'wrong' -From "2001:db8:0:1::$_") }
+            Get-SignInStatus -Name 'asmith' -Secret $good -From '2001:db8:0:1::99' | Should Be 'locked'
+            Get-SignInStatus -Name 'asmith' -Secret $good -From '2001:db8:0:2::1' | Should Be 'ok'
+        }
         It 'believes only the address that the proxy itself added' {
             Get-aDBAClientAddress -RemoteAddress '127.0.0.1' -HeaderValue '1.2.3.4, 10.0.0.7' | Should Be '10.0.0.7'
             Get-aDBAClientAddress -RemoteAddress '127.0.0.1' -HeaderValue 'not-an-address' | Should Be '127.0.0.1'

@@ -46,6 +46,8 @@ CREATE TABLE [adba].[remediation_audit]
     [resolved_change_class] NVARCHAR (16) NULL,
     -- CM-3a logical ref -> adba.change_request (nullable, INSERT-time only; zero writers in v1).
     [change_id]       BIGINT          NULL,
+    -- The SQL login that wrote the row. actor is the person it names; the login cannot be made up.
+    [login_name]      SYSNAME         NULL CONSTRAINT [DF_adba_remediation_audit_login] DEFAULT (ORIGINAL_LOGIN()),
     [started_utc]     DATETIME2 (3)   NOT NULL CONSTRAINT [DF_adba_remediation_audit_started_utc] DEFAULT (SYSUTCDATETIME()),
     [completed_utc]   DATETIME2 (3)   NULL,
     CONSTRAINT [PK_adba_remediation_audit] PRIMARY KEY CLUSTERED ([audit_id] ASC),

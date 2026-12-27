@@ -27,6 +27,6 @@ BEGIN
         (N'auto_allowed', CONVERT(NVARCHAR (4000), d.[auto_allowed]), CONVERT(NVARCHAR (4000), i.[auto_allowed]))
     ) v (column_name, old_value, new_value)
     WHERE EXISTS (SELECT v.old_value EXCEPT SELECT v.new_value)
-      AND NOT (d.[action_code] IS NULL AND @actor = N'aDBA publish');
+      AND NOT (d.[action_code] IS NULL AND @actor = N'aDBA publish' AND IS_ROLEMEMBER(N'db_owner') = 1);
 END;
 GO

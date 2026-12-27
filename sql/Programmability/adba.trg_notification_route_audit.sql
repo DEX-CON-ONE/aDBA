@@ -19,6 +19,6 @@ BEGIN
         (N'refire_minutes', CONVERT(NVARCHAR (4000), d.[refire_minutes]), CONVERT(NVARCHAR (4000), i.[refire_minutes]))
     ) v (column_name, old_value, new_value)
     WHERE EXISTS (SELECT v.old_value EXCEPT SELECT v.new_value)
-      AND NOT (d.[escalation_tier] IS NULL AND @actor = N'aDBA publish');
+      AND NOT (d.[escalation_tier] IS NULL AND @actor = N'aDBA publish' AND IS_ROLEMEMBER(N'db_owner') = 1);
 END;
 GO

@@ -17,6 +17,6 @@ BEGIN
         (N'revoked_utc', CONVERT(NVARCHAR (4000), d.[revoked_utc]), CONVERT(NVARCHAR (4000), i.[revoked_utc]))
     ) v (column_name, old_value, new_value)
     WHERE EXISTS (SELECT v.old_value EXCEPT SELECT v.new_value)
-      AND NOT (d.[acceptance_id] IS NULL AND @actor = N'aDBA publish');
+      AND NOT (d.[acceptance_id] IS NULL AND @actor = N'aDBA publish' AND IS_ROLEMEMBER(N'db_owner') = 1);
 END;
 GO

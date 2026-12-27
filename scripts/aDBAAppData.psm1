@@ -233,7 +233,8 @@ SELECT mode = (SELECT config_value FROM adba.config WHERE config_key = N'remedia
        node_role = (SELECT config_value FROM adba.config WHERE config_key = N'node_role'),
        can_change = ISNULL(HAS_PERMS_BY_NAME(N'adba.usp_set_config', N'OBJECT', N'EXECUTE'), 0),
        server_time = SYSDATETIME(), login_name = ORIGINAL_LOGIN(), is_open = wr.is_open, next_window_utc = wr.next_open_utc,
-       quiet_name = (SELECT q.name FROM adba.maintenance_window q WHERE q.window_id = wr.quiet_window_id)
+       quiet_name = (SELECT q.name FROM adba.maintenance_window q WHERE q.window_id = wr.quiet_window_id),
+       quiet_once = (SELECT COUNT(*) FROM adba.maintenance_window q WHERE q.window_id = wr.quiet_window_id AND q.active_to_date IS NOT NULL)
 FROM adba.ufn_window_resolve(CONVERT(DATETIME2(0), SYSDATETIME()), NULL, N'instance') wr;
 '@
     Actions  = 'SELECT action_code, display_name, tier, enabled, requires_window, auto_allowed FROM adba.action_catalog WHERE available_mi = 1 OR CONVERT(INT, SERVERPROPERTY(N''EngineEdition'')) <> 8 ORDER BY auto_allowed DESC, action_code;'

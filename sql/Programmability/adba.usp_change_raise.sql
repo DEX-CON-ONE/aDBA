@@ -27,7 +27,7 @@ BEGIN
 
     SELECT @reason = NULLIF(LTRIM(RTRIM(@reason)), N''), @schema_name = NULLIF(LTRIM(RTRIM(@schema_name)), N''),
            @object_name = NULLIF(LTRIM(RTRIM(@object_name)), N''), @index_name = NULLIF(LTRIM(RTRIM(@index_name)), N''),
-           @file_name = NULLIF(LTRIM(RTRIM(@file_name)), N''), @requested_by = ISNULL(@requested_by, ORIGINAL_LOGIN());
+           @file_name = NULLIF(LTRIM(RTRIM(@file_name)), N''), @requested_by = ISNULL(NULLIF(@requested_by, N'system'), ORIGINAL_LOGIN());
 
     IF @action_code IS NULL OR @action_code NOT IN (N'run_backup', N'run_checkdb', N'update_statistics', N'index_rebuild', N'grow_file')
         THROW 50100, 'That change cannot be requested here.', 1;
@@ -47,6 +47,8 @@ BEGIN
         THROW 50100, 'Enter the index.', 1;
     IF @action_code = N'grow_file' AND (@file_name IS NULL OR @new_size_mb IS NULL OR @new_size_mb < 1)
         THROW 50100, 'Enter the file''s logical name and its new size in MB.', 1;
+    IF @new_size_mb > 16777216
+        THROW 50100, 'A file can be at most 16777216 MB (16 TB).', 1;
     IF @action_code = N'run_backup' AND (@backup_type IS NULL OR @backup_type NOT IN (N'full', N'log'))
         THROW 50100, 'Choose a full or a log backup.', 1;
 
@@ -63,6 +65,9 @@ BEGIN
     IF EXISTS (SELECT 1 FROM adba.change_request
                WHERE sql_instance = @instance AND trigger_ref = @trigger_ref AND closed_utc IS NULL)
         THROW 50100, 'The same change is already open.', 1;
+
+    IF (SELECT COUNT(*) FROM adba.change_request WHERE requested_by = @requested_by AND closed_utc IS NULL) >= 20
+        THROW 50100, 'You already have 20 open requests. Decide or cancel some first.', 1;
 
     DECLARE @params NVARCHAR (MAX) =
         (SELECT database_name = @database_name, schema_name = @schema_name, object_name = @object_name, index_name = @index_name,

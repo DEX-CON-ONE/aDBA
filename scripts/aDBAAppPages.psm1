@@ -29,7 +29,7 @@ $script:States = @{
     failed = 'Failed'; rejected = 'Denied'; cancelled = 'Cancelled'
 }
 $script:Modes = [ordered]@{
-    detect_only         = @('Only watch', 'aDBA finds and reports problems. It never changes anything.')
+    detect_only         = @('Only watch', 'aDBA finds and reports problems. It changes nothing unless a person asks for a change here and it is approved.')
     approval            = @('Ask first', 'aDBA proposes fixes and waits for a person to approve each one.')
     auto_within_windows = @('Fix automatically', 'aDBA runs the fixes marked Automatic below by itself, heavy ones only inside a maintenance window. It still asks about the rest.')
 }
@@ -144,7 +144,8 @@ function ConvertTo-aDBAAppRiskPage {
     param([Parameter(Mandatory = $true)][hashtable]$App, [Parameter(Mandatory = $true)]$Check, [hashtable]$Form = @{})
     $title = Get-ReportCheckTitle -CheckName $Check['check_name'] -CanonRef $Check['canon_ref']
     $body = '<h1>Accept this risk: ' + (ConvertTo-Text $title) + '</h1><p class="lede">' + (ConvertTo-Text $Check['detects']) + '</p><div class="panel" style="margin-top:18px">' +
-        '<p style="margin-top:0">Until the date you choose, this finding does not count in the health score, sends no alerts and gets no fixes. aDBA keeps checking, and lists it as accepted at the foot of the health page and under Settings.</p>' +
+        '<p style="margin-top:0">Until the date you choose, this finding does not count in the health score, sends no alerts and gets no fixes. aDBA keeps checking, and lists it as accepted at the foot of the health page and under Settings. A warning that turns critical counts again.</p>' +
+        $(if ($Check['canon_ref'] -in 'B1', 'B2', 'C1') { '<p><b>This check covers every database on the server.</b> Accepting it hides the others too, and stops their automatic fixes.</p>' }) +
         (Get-FormHtml -App $App -Action '/risk/accept' -Body ((Get-HiddenHtml 'check' $Check['check_id']) +
             '<label class="f" for="reason">Why is this acceptable?</label><textarea id="reason" name="reason" maxlength="1000" required>' + (ConvertTo-Text $Form['reason']) + '</textarea>' +
             '<label class="f" for="days">For how long?</label>' + (Get-SelectHtml -Name 'days' -Options ([ordered]@{ '7' = '1 week'; '30' = '30 days'; '90' = '90 days'; '180' = '6 months'; '365' = '1 year' }) -Selected $(if ($Form['days']) { $Form['days'] } else { '90' })) +
@@ -539,7 +540,8 @@ function ConvertTo-aDBAAppSettingsPage {
     if ($edit) {
         & $add (Get-FormHtml -App $App -Action '/settings/quiet' -Body ('<div class="forms"><label for="minutes">For</label>' + (Get-SelectHtml -Name 'minutes' -Options ([ordered]@{ '30' = '30 minutes'; '60' = '1 hour'; '120' = '2 hours'; '240' = '4 hours'; '480' = '8 hours'; '720' = '12 hours' }) -Selected '60') +
             '<input name="reason" maxlength="60" placeholder="What is it for?" aria-label="What is it for?" required><button type="submit" name="do" value="start">Start</button></div>'))
-        if ($quiet) { & $add (Get-FormHtml -App $App -Action '/settings/quiet' -Body '<div class="forms"><button type="submit" name="do" value="stop">End it now</button></div>') }
+        if ($quiet -and -not (Get-Cell $server 'quiet_once')) { & $add '<p class="muted">This one comes back every week. Change it under <a href="#windows">Windows</a>.</p>' }
+        elseif ($quiet) { & $add (Get-FormHtml -App $App -Action '/settings/quiet' -Body '<div class="forms"><button type="submit" name="do" value="stop">End it now</button></div>') }
     }
     & $add '</div>'
 

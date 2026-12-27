@@ -36,8 +36,9 @@ BEGIN
     BEGIN TRANSACTION;
     UPDATE adba.risk_acceptance SET revoked_utc = SYSUTCDATETIME(), revoked_by = @actor
     WHERE check_id = @check_id AND revoked_utc IS NULL AND expires_utc > SYSUTCDATETIME();
-    INSERT INTO adba.risk_acceptance (check_id, canon_ref, check_name, reason, accepted_by, expires_utc)
-    VALUES (@check_id, @ref, @name, @reason, @actor, DATEADD(DAY, @days, SYSUTCDATETIME()));
+    INSERT INTO adba.risk_acceptance (check_id, canon_ref, check_name, reason, accepted_by, expires_utc, accepted_status)
+    VALUES (@check_id, @ref, @name, @reason, @actor, DATEADD(DAY, @days, SYSUTCDATETIME()),
+            (SELECT last_check_status FROM dbo.sqlwatch_meta_check WHERE check_id = @check_id AND sql_instance = CONVERT(VARCHAR (32), SERVERPROPERTY('ServerName'))));
     COMMIT TRANSACTION;
     EXEC sys.sp_set_session_context @key = N'adba_actor', @value = NULL;
 END;

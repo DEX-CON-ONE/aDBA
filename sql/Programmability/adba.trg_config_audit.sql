@@ -16,7 +16,7 @@ BEGIN
         (N'config_value', CONVERT(NVARCHAR (4000), d.[config_value]), CONVERT(NVARCHAR (4000), i.[config_value]))
     ) v (column_name, old_value, new_value)
     WHERE EXISTS (SELECT v.old_value EXCEPT SELECT v.new_value)
-      AND NOT (d.[config_key] IS NULL AND @actor = N'aDBA publish')
+      AND NOT (d.[config_key] IS NULL AND @actor = N'aDBA publish' AND IS_ROLEMEMBER(N'db_owner') = 1)
       AND COALESCE(i.[config_key], d.[config_key]) NOT LIKE N'%[_]utc';
 END;
 GO

@@ -16,7 +16,7 @@ BEGIN
     SET NOCOUNT ON;
     SET XACT_ABORT ON;
     SET @result = N'too_late';
-    SET @actor = ISNULL(@actor, ORIGINAL_LOGIN());
+    SET @actor = ISNULL(NULLIF(@actor, N'system'), ORIGINAL_LOGIN());
     SET @reason = NULLIF(LTRIM(RTRIM(@reason)), N'');
 
     IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE change_id = @change_id AND state = N'scheduled')

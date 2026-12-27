@@ -114,10 +114,18 @@ Describe 'Nonce lifecycle' {
         (Test-aDBAPortalNonce -Nonce $null -Context 's1') | Should Be $false
     }
     It 'the store prunes and caps at 500 entries even after minting 600' {
-        1..600 | ForEach-Object { [void](New-aDBAPortalNonce -Context 's1') }
+        1..600 | ForEach-Object { [void](New-aDBAPortalNonce -Context "s$_") }
         # Reach into the module scope to check the store size without a public getter.
         $count = & (Get-Module aDBAApprovalPortal) { $script:NonceStore.Count }
         $count | Should BeLessThan 501
+    }
+    It 'one session opening many forms does not use up another one''s' {
+        $mine = New-aDBAPortalNonce -Context 'me'
+        1..60 | ForEach-Object { $last = New-aDBAPortalNonce -Context 'busy' }
+        $busy = & (Get-Module aDBAApprovalPortal) { @($script:NonceStore.Keys | Where-Object { $_ -like 'busy|*' }).Count }
+        $busy | Should Be 50
+        (Test-aDBAPortalNonce -Nonce $mine -Context 'me') | Should Be $true
+        (Test-aDBAPortalNonce -Nonce $last -Context 'busy') | Should Be $true
     }
 }
 

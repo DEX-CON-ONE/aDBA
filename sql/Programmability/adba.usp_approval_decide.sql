@@ -92,6 +92,9 @@ BEGIN
         SET state = N'cancelled', closed_outcome = N'cancelled', closed_by = N'system', closed_utc = SYSUTCDATETIME(),
             closed_note = N'The request expired before anyone decided.', modified_utc = SYSUTCDATETIME()
         WHERE approval_id = @aid AND state = N'awaiting_approval';
+        -- An incident left open would stop the same fix from ever being proposed again.
+        UPDATE adba.incident SET status = N'closed', closed_utc = SYSUTCDATETIME()
+        WHERE incident_id = @incident_id AND status = N'open';
         COMMIT TRANSACTION;
         SET @result = N'expired';
         RETURN;
@@ -148,8 +151,10 @@ BEGIN
         SET acknowledged_utc = SYSUTCDATETIME(), acknowledged_by = @approver
     WHERE incident_id = @incident_id AND acknowledged_utc IS NULL;
 
-    -- Recover the $.params the dispatcher persisted on the ADBA_NOTIFY descriptor so the
-    -- approved execution targets EXACTLY what was detected (no re-derivation/concatenation).
+    -- The target is the one stored with the change, so the approved execution does EXACTLY what
+    -- was shown (no re-derivation/concatenation). Requests raised before change records existed
+    -- have it only on the ADBA_NOTIFY item, which retention deletes after a week.
+    DECLARE @change_id BIGINT = (SELECT MAX(change_id) FROM adba.change_request WHERE approval_id = @aid);
     DECLARE @notify_exec NVARCHAR (MAX) =
     (
         SELECT TOP (1) CONVERT(NVARCHAR(MAX), q.action_exec)
@@ -161,11 +166,8 @@ BEGIN
 
     DECLARE @sql_instance VARCHAR (32) =
         (SELECT sql_instance FROM adba.incident WHERE incident_id = @incident_id);
-    DECLARE @trigger_ref NVARCHAR (256) = JSON_VALUE(@notify_exec, N'$.trigger_ref');
-    DECLARE @params_json NVARCHAR (MAX) = JSON_QUERY(@notify_exec, N'$.params');
-
-    -- Requests raised before change records existed have none.
-    DECLARE @change_id BIGINT = (SELECT MAX(change_id) FROM adba.change_request WHERE approval_id = @aid);
+    DECLARE @trigger_ref NVARCHAR (256) = COALESCE((SELECT trigger_ref FROM adba.change_request WHERE change_id = @change_id), JSON_VALUE(@notify_exec, N'$.trigger_ref'));
+    DECLARE @params_json NVARCHAR (MAX) = COALESCE((SELECT params FROM adba.change_request WHERE change_id = @change_id AND ISJSON(params) = 1), JSON_QUERY(@notify_exec, N'$.params'));
 
     -- Audit the approval (actor = approver) before the worker runs.
     INSERT INTO adba.remediation_audit

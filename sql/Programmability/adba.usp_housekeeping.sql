@@ -3,7 +3,7 @@
 -- =============================================================================
 -- Run daily by the 'aDBA - Housekeeping' job. Applies the SQLWATCH retention settings to the
 -- monitoring data, removes expired aDBA backups (adba.usp_backup_cleanup), then expires
--- metric samples, closed notifications and, on a central server, old receipts and daily scores.
+-- metric samples, closed notifications, finished changes and, on a central server, old receipts and daily scores.
 --
 -- Each step has its own TRY/CATCH, so one failing step does not stop the rest. The
 -- procedure still fails at the end, so the Agent job shows red.
@@ -37,6 +37,7 @@ BEGIN
             @outbound INT = TRY_CONVERT(INT, (SELECT config_value FROM adba.config WHERE config_key = N'outbound_retention_days')),
             @inbox INT = TRY_CONVERT(INT, (SELECT config_value FROM adba.config WHERE config_key = N'rollup_inbox_retention_days')),
             @scores INT = TRY_CONVERT(INT, (SELECT config_value FROM adba.config WHERE config_key = N'fleet_score_retention_days')),
+            @changes INT = TRY_CONVERT(INT, (SELECT config_value FROM adba.config WHERE config_key = N'change_retention_days')),
             @rows INT = 1;
     BEGIN TRY
         WHILE @rows > 0
@@ -60,6 +61,15 @@ BEGIN
             WHERE received_utc < DATEADD(DAY, -ISNULL(NULLIF(@inbox, 0), 14), SYSUTCDATETIME());
             SET @rows = @@ROWCOUNT;
         END;
+        SET @rows = CASE WHEN @changes > 0 THEN 1 ELSE 0 END;
+        WHILE @rows > 0
+        BEGIN
+            DELETE TOP (10000) FROM adba.change_request WHERE closed_utc < DATEADD(DAY, -@changes, SYSUTCDATETIME());
+            SET @rows = @@ROWCOUNT;
+        END;
+        -- The text of someone's query can hold customer data, and is only needed to decide.
+        UPDATE adba.change_request SET context = JSON_MODIFY(context, N'$.last_query', NULL)
+        WHERE closed_utc < DATEADD(DAY, -30, SYSUTCDATETIME()) AND ISJSON(context) = 1 AND JSON_VALUE(context, N'$.last_query') IS NOT NULL;
         DELETE FROM adba.fleet_score_day
         WHERE day_utc < DATEADD(DAY, -ISNULL(NULLIF(@scores, 0), 400), SYSUTCDATETIME());
     END TRY

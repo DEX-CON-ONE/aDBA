@@ -19,7 +19,9 @@
       * A session ends after 30 minutes without use, after 8 hours in any case, when its
         account is removed or disabled, and when its password changes.
       * Five wrong passwords for one name from one address lock that pair for 15 minutes, and
-        50 wrong passwords from anywhere within 15 minutes pause all sign-ins.
+        20 wrong passwords from one address, over all names, lock that address. Nothing locks
+        everyone out, because a stranger could then do that on purpose. An IPv6 network (/64)
+        counts as one address.
       * An unknown name costs the same time as a wrong password.
 
     This module does no I/O except reading and writing the approver file, and never logs a
@@ -258,6 +260,10 @@ function Test-aDBAApproverSignIn {
     )
     $cutoff = $Now.AddMinutes(-$script:LockoutMinutes)
     [void]$script:Failures.RemoveAll([Predicate[hashtable]] { param($f) $f.At -le $cutoff })
+    $ip = $null
+    if ([System.Net.IPAddress]::TryParse($RemoteAddress, [ref]$ip) -and $ip.AddressFamily -eq 'InterNetworkV6') {
+        $RemoteAddress = if ($ip.IsIPv4MappedToIPv6) { $ip.MapToIPv4().ToString() } else { [BitConverter]::ToString($ip.GetAddressBytes(), 0, 8) }
+    }
     $key = "$($Name.ToLowerInvariant())|$RemoteAddress"
     $mine = @($script:Failures | Where-Object { $_.Key -eq $key }).Count
     $here = @($script:Failures | Where-Object { $_.Address -eq $RemoteAddress }).Count

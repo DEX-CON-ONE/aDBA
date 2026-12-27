@@ -145,9 +145,10 @@ function Invoke-aDBADashboardDecision {
     $minted = New-aDBAMagicLinkToken -ApprovalId $ApprovalId -SigningKey $signingKey -TtlMinutes $DashboardTokenTtlMinutes
     $hashBytes = [byte[]](Get-TokenHashBytes -Token $minted.Token)
 
+    # The time limit is set by SQL Server's clock, which is also the one that checks it.
     $rowsAffected = Invoke-aDBASqlNonQueryLocal `
-        -Query "UPDATE adba.approval SET token_hash = @h, expires_utc = @e WHERE approval_id = @id AND status = N'pending'" `
-        -Params @{ h = $hashBytes; e = $minted.ExpiresUtc; id = $ApprovalId }
+        -Query "UPDATE adba.approval SET token_hash = @h, expires_utc = DATEADD(MINUTE, @m, SYSUTCDATETIME()) WHERE approval_id = @id AND status = N'pending'" `
+        -Params @{ h = $hashBytes; m = $DashboardTokenTtlMinutes; id = $ApprovalId }
 
     if ($rowsAffected -eq 0) {
         # Pending-guard tripped: someone else decided it between our re-read and this
