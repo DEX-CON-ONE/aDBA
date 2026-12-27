@@ -161,11 +161,13 @@ BEGIN
     IF @notices > 20
         INSERT INTO @line (section, tone, title) VALUES (N'Notices', N'none', CONCAT(@notices - 20, N' older'));
 
-    -- 7. Gaps.
+    -- 7. Gaps. A new server has a dozen of the same kind, so a kind gets three lines at most.
     INSERT INTO @line (section, tone, title)
-    SELECT CASE gap WHEN N'accepted' THEN N'Accepted risks' ELSE N'Not covered right now' END, CASE gap WHEN N'accepted' THEN N'none' ELSE N'warning' END, detail
-    FROM #adba_digest_gaps
-    ORDER BY CASE gap WHEN N'accepted' THEN 2 ELSE 1 END, gap, detail;
+    SELECT CASE g.gap WHEN N'accepted' THEN N'Accepted risks' ELSE N'Not covered right now' END, CASE g.gap WHEN N'accepted' THEN N'none' ELSE N'warning' END,
+           CASE WHEN g.rn = 3 AND g.n > 3 THEN CONCAT(g.n - 2, N' more like these') ELSE g.detail END
+    FROM (SELECT gap, detail, rn = ROW_NUMBER() OVER (PARTITION BY gap ORDER BY detail), n = COUNT(*) OVER (PARTITION BY gap) FROM #adba_digest_gaps) g
+    WHERE g.rn <= 3
+    ORDER BY CASE g.gap WHEN N'accepted' THEN 2 ELSE 1 END, g.gap, g.rn;
 
     DECLARE @items NVARCHAR (MAX) = (SELECT section, tone, title, detail, link FROM @line ORDER BY n FOR JSON PATH);
     IF @debug = 1 BEGIN PRINT @items; RETURN; END;
