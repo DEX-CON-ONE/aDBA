@@ -18,7 +18,7 @@ supply:
 |---|---|---|
 | Notification email (SMTP) | Only if you configure an SMTP host in the sender's local secret store | Your SMTP server |
 | Teams / Slack / Discord / pager webhooks | Only if you configure the webhook URL(s) | Your webhook URLs |
-| Approval magic-link round-trip | Only if you run the approval endpoint | Your own endpoint host |
+| Approval magic-link round-trip | Only if you run the app (`Start-aDBAApp.ps1`) | Your own machine that runs it |
 | Installer component downloads (optional First Responder Kit / Ola Hallengren / sp_WhoIsActive) | Only if you opt in to installing those components | The upstream projects' public repositories |
 
 A channel with no configured secret/URL is skipped. There is no default destination for

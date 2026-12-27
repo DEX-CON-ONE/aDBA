@@ -79,9 +79,19 @@ try {
     & (Join-Path $PackageRoot 'tools/Verify-Install.ps1') -SqlInstance $SqlInstance
     Assert-That ($LASTEXITCODE -eq 0) 'Verify-Install passes'
 
+    # The change below ends every session in the database, and the installer has just started a job there.
+    $idle = Wait-Until -Seconds 120 {
+        (Invoke-Db -Database 'msdb' -Query "SELECT COUNT(*) FROM dbo.sysjobactivity a JOIN dbo.sysjobs j ON j.job_id = a.job_id WHERE j.name LIKE N'aDBA%' AND a.session_id = (SELECT MAX(session_id) FROM dbo.syssessions) AND a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL") -eq 0
+    }
+    Assert-That $idle 'the jobs started by the installer finish'
+    Stop-Service -Name $AgentServiceName
+    Invoke-Db -Database 'master' -Query 'ALTER DATABASE aDBA SET RECOVERY FULL; ALTER DATABASE aDBA SET ACCELERATED_DATABASE_RECOVERY = ON WITH ROLLBACK IMMEDIATE;' | Out-Null
+    Start-Service -Name $AgentServiceName
+
     # The guide says Windows PowerShell 5.1 works too. Running it again is also the upgrade path.
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -SqlInstance $SqlInstance -DacpacPath $common.DacpacPath -SenderScriptPath $common.SenderScriptPath -LeastPrivilege | Out-Host
     Assert-That ($LASTEXITCODE -eq 0) 'Windows PowerShell 5.1 can run the installer over an existing install'
+    Assert-That ((Invoke-Db -Database 'master' -Query "SELECT COUNT(*) FROM sys.databases WHERE name = N'aDBA' AND recovery_model = 1 AND is_accelerated_database_recovery_on = 1") -eq 1) 'and the database options the DBA set are kept'
     Assert-That ((Invoke-Db -Database 'msdb' -Query "SELECT COUNT(*) FROM dbo.sysjobs WHERE name LIKE N'aDBA%' AND SUSER_SNAME(owner_sid) = N'aDBA_jobs'") -eq 6) 'and -LeastPrivilege gives six jobs to the limited login'
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PackageRoot 'tools/Verify-Install.ps1') -SqlInstance $SqlInstance | Out-Host
     Assert-That ($LASTEXITCODE -eq 0) 'and the verification'
@@ -115,7 +125,7 @@ EXEC adba.usp_remediation_dispatch N'index_rebuild', @i, N'chk:windows-page', N'
 SELECT @id;
 '@
     $page = 'http://localhost:8615'
-    $endpoint = Start-Process -FilePath 'powershell.exe' -PassThru -NoNewWindow -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$DeployPath\Start-aDBAApprovalEndpoint.ps1", '-SqlInstance', $SqlInstance, '-ConfigPath', $secretFile, '-ApproverPath', $approvers, '-ClientAddressHeader', 'X-Forwarded-For'
+    $endpoint = Start-Process -FilePath 'powershell.exe' -PassThru -NoNewWindow -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$DeployPath\Start-aDBAApp.ps1", '-SqlInstance', $SqlInstance, '-ConfigPath', $secretFile, '-ApproverPath', $approvers, '-ClientAddressHeader', 'X-Forwarded-For'
     try {
         Assert-That (Wait-Until -Seconds 60 { try { (Invoke-WebRequest "$page/healthz").StatusCode -eq 200 } catch { $false } }) 'the approvals page starts in Windows PowerShell 5.1'
         $wrong = Invoke-WebRequest "$page/signin" -Method Post -Body @{ name = 'asmith'; password = 'wrong' } -SkipHttpErrorCheck
@@ -123,8 +133,13 @@ SELECT @id;
         $guess = @{ Uri = "$page/signin"; Method = 'Post'; Headers = @{ 'X-Forwarded-For' = '10.0.0.7, 10.9.9.9' }; Body = @{ name = 'asmith'; password = 'wrong' }; SkipHttpErrorCheck = $true }
         1..5 | ForEach-Object { Invoke-WebRequest @guess | Out-Null }
         Assert-That ((Invoke-WebRequest @guess).StatusCode -eq 429) 'and locks an address behind a proxy after five wrong passwords'
-        $list = Invoke-WebRequest "$page/signin" -Method Post -Body @{ name = 'asmith'; password = $password } -SessionVariable session
-        Assert-That ($list.Content -match 'name="nonce" value="([^"]+)"') 'but signs an approver in from another address'
+        $landing = Invoke-WebRequest "$page/signin" -Method Post -Body @{ name = 'asmith'; password = $password } -SessionVariable session
+        Assert-That ($landing.Content -match 'Health score') 'signs an approver in from another address and shows the health page'
+        foreach ($path in 'activity', 'settings', 'changes/new', 'changes/new?action=index_rebuild') {
+            Assert-That ((Invoke-WebRequest "$page/$path" -WebSession $session -SkipHttpErrorCheck).StatusCode -eq 200) "and shows /$path"
+        }
+        $list = Invoke-WebRequest "$page/changes" -WebSession $session
+        Assert-That ($list.Content -match 'name="nonce" value="([^"]+)"') 'and the changes page'
         Invoke-WebRequest "$page/approvals/decide" -Method Post -WebSession $session -Body @{ approval_id = $approvalId; decision = 'deny'; confirm = '1'; nonce = $Matches[1] } | Out-Null
         Assert-That ((Invoke-Db "SELECT CONCAT(status, N' ', approver) FROM adba.approval WHERE approval_id = $approvalId") -eq 'rejected approver:asmith') 'and records who decided'
     }

@@ -8,15 +8,11 @@
 
 import { test, expect } from '@playwright/test';
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import sql from 'mssql';
+import { connect, raise as raiseIn, readSecret, signIn } from './helpers.js';
 
-const SECRETS_DIR = process.env.SECRETS_DIR;
-const readSecret = (name) => fs.readFileSync(path.join(SECRETS_DIR, name), 'utf8').trim();
 const HMAC_KEY = JSON.parse(readSecret('notify.secrets.json')).hmac.signingKey;
 const APPROVER = 'browser-tester';
-const APPROVER_PASSWORD = readSecret('approver-password.txt');
 
 // Must match aDBAMagicLink.psm1: base64url("approvalId.expiresUnix.nonce.hmac")
 const base64Url = (buf) => buf.toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
@@ -31,14 +27,7 @@ function mintToken(approvalId, ttlSeconds = 3600, key = HMAC_KEY) {
 let pool;
 
 test.beforeAll(async () => {
-  pool = await sql.connect({
-    server: 'localhost',
-    port: Number(process.env.TEST_SQL_PORT || 14333),
-    database: process.env.TEST_DB_NAME || 'aDBA_BrowserTest',
-    user: 'sa',
-    password: readSecret('sa-password.txt'),
-    options: { trustServerCertificate: true, encrypt: true },
-  });
+  pool = await connect();
   // One maintenance window, always about twelve hours away, so it is never open during a run.
   await pool.request().query(`
     UPDATE adba.maintenance_window
@@ -48,20 +37,7 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => { await pool?.close(); });
 
-/** Raises a request through the real dispatcher and returns its approval id. */
-async function raise(actionCode, triggerRef) {
-  const result = await pool.request()
-    .input('action', actionCode)
-    .input('trigger', triggerRef)
-    .query(`
-      DECLARE @o NVARCHAR(16), @audit BIGINT, @id BIGINT, @server VARCHAR(32) = @@SERVERNAME;
-      EXEC adba.usp_remediation_dispatch @action_code = @action, @sql_instance = @server, @trigger_ref = @trigger,
-           @context = N'{"database_name":"SalesDemo"}', @outcome = @o OUTPUT, @audit_id = @audit OUTPUT, @approval_id = @id OUTPUT;
-      SELECT id = @id;`);
-  const id = result.recordsets.at(-1)[0].id;
-  expect(id, 'the dispatcher should have asked for approval').toBeTruthy();
-  return id;
-}
+const raise = (actionCode, triggerRef) => raiseIn(pool, actionCode, triggerRef);
 
 /** Does what the sender does: mints a link and stores only the token's hash. */
 async function emailedToken(approvalId) {
@@ -79,11 +55,10 @@ async function approval(id) {
   return result.recordset[0];
 }
 
-async function signIn(page, password = APPROVER_PASSWORD, name = APPROVER) {
-  await page.goto('/signin');
-  await page.getByLabel('Name').fill(name);
-  await page.getByLabel('Password').fill(password);
-  await page.getByRole('button', { name: 'Sign in' }).click();
+/** Signs in and, when that worked, opens the changes page. */
+async function openChanges(page) {
+  await signIn(page);
+  await page.goto('/changes');
 }
 
 const card = (page, id) => page.locator('.finding').filter({ has: page.locator(`input[name=approval_id][value="${id}"]`) });
@@ -152,7 +127,7 @@ test.describe('signing in', () => {
 
   test('the session cookie is hidden from scripts, and signing out ends the session', async ({ page, context }) => {
     await signIn(page);
-    await expect(page).toHaveURL(/\/approvals$/);
+    await expect(page).toHaveURL(/:\d+\/$/);
     await expect(page.getByText(`Signed in as ${APPROVER}`)).toBeVisible();
     const cookies = await context.cookies();
     const session = cookies.find((c) => c.name === 'aDBA_session');
@@ -172,14 +147,14 @@ test.describe('signing in', () => {
     await signIn(page, 'wrong-password', 'locked-out');
     await expect(page.getByRole('alert')).toContainText('Too many failed attempts');
     await signIn(page);
-    await expect(page).toHaveURL(/\/approvals$/);
+    await expect(page).toHaveURL(/:\d+\/$/);
   });
 });
 
-test.describe('the approvals page', () => {
-  test('a fix that needs a window says so, and waits after approval', async ({ page }) => {
+test.describe('deciding', () => {
+  test('a fix that needs a window says so, waits after approval, and can be cancelled', async ({ page }) => {
     const id = await raise('index_rebuild', 'T-window');
-    await signIn(page);
+    await openChanges(page);
     await expect(card(page, id)).toContainText('If approved, it waits for the next maintenance window');
     await card(page, id).getByRole('button', { name: 'Approve' }).click();
     expect((await approval(id)).status).toBe('pending');
@@ -195,19 +170,34 @@ test.describe('the approvals page', () => {
       WHERE action_exec_type = 'ADBA_REMEDIATE' AND JSON_VALUE(action_exec, '$.approval_id') = @id`);
     expect(queued.recordset).toEqual([{ exec_status: null }]);
 
+
     await page.getByRole('link', { name: 'Back to approvals' }).click();
-    await expect(page.getByRole('listitem').filter({ hasText: 'T-window' }).last()).toContainText('window opens');
+    const change = await pool.request().input('id', id).query('SELECT change_id FROM adba.change_request WHERE approval_id = @id');
+    const link = page.locator(`a[href="/changes/view?id=${change.recordset[0].change_id}"]`);
+    await expect(page.getByRole('listitem').filter({ has: link })).toContainText('window, which opens');
+    await link.click();
+    await page.getByLabel('Stop it before it starts').fill('Not needed any more');
+    await page.getByRole('button', { name: 'Cancel this change' }).click();
+    await expect(page.getByRole('status')).toContainText('cancelled');
+    await expect(page.locator('.lede')).toContainText('Cancelled');
+    await expect(page.locator('body')).toContainText('Not needed any more');
+
+    // The reason belongs to the cancellation, not to the approval before it.
+    await page.goto('/activity');
+    const rows = page.getByRole('row').filter({ hasText: 'T-window' });
+    await expect(rows.filter({ hasText: 'cancelled before it started' }).first()).toContainText('Not needed any more');
+    await expect(rows.filter({ hasText: 'Approved' }).first()).not.toContainText('Not needed any more');
   });
 
-  test('a fix that needs no window says it runs next', async ({ page }) => {
+  test('a fix that needs no window says it runs soon', async ({ page }) => {
     const id = await raise('grow_file', 'T-no-window');
-    await signIn(page);
-    await expect(card(page, id)).toContainText('If approved, it runs the next time the remediation job runs');
+    await openChanges(page);
+    await expect(card(page, id)).toContainText('If approved, it runs within a few minutes');
   });
 
   test('deny records who decided', async ({ page }) => {
     const id = await raise('grow_file', 'T-deny');
-    await signIn(page);
+    await openChanges(page);
     await card(page, id).getByRole('button', { name: 'Deny' }).click();
     await page.getByRole('button', { name: 'Confirm Deny' }).click();
     await expect(page.getByRole('heading', { name: 'Denied' })).toBeVisible();
@@ -216,12 +206,12 @@ test.describe('the approvals page', () => {
 
   test("one person's form does not work in another session", async ({ page, browser }) => {
     const id = await raise('grow_file', 'T-nonce');
-    await signIn(page);
+    await openChanges(page);
     const nonce = await card(page, id).locator('input[name=nonce]').first().inputValue();
     const other = await browser.newContext();
     try {
       const otherPage = await other.newPage();
-      await signIn(otherPage);
+      await openChanges(otherPage);
       const res = await other.request.post('/approvals/decide', {
         form: { approval_id: String(id), decision: 'approve', confirm: '1', nonce },
       });

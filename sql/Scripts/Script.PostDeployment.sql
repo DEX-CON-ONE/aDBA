@@ -9,6 +9,10 @@
   self-contained and idempotent.
 */
 
+-- Names the publish in adba.catalog_audit. Rows the seeds add are not recorded there; a shipped
+-- value they change is.
+EXEC sys.sp_set_session_context @key = N'adba_actor', @value = N'aDBA publish';
+GO
 :r .\PostDeploy\Seed.Versions.sql
 :r .\PostDeploy\Seed.Config.sql
 -- Vendored SQLWATCH runtime config (snapshot types, config, perf counters, exclusions).
@@ -27,4 +31,6 @@
 -- reserved change-management config keys. Must run AFTER Seed.RemediationEngine.sql (the
 -- action_catalog rows must already exist for the UPDATE to have anything to stamp).
 :r .\PostDeploy\Seed.ChangeManagement.sql
+GO
+EXEC sys.sp_set_session_context @key = N'adba_actor', @value = NULL;
 GO

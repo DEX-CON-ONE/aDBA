@@ -298,6 +298,16 @@ IF @cur_mb IS NULL
     THROW 50021, ''grow_file: file not found in target database'', 1;
 IF @new_size_mb <= @cur_mb
     THROW 50022, ''grow_file: new size must be GREATER than current size (grow-only; shrink is a separate approval)'', 1;
+-- Leave room on the disk: backup_min_free_mb, or a tenth of the disk where that is less.
+DECLARE @free_mb bigint, @keep_mb bigint, @file_id int, @db_id int = DB_ID(@database_name), @msg nvarchar(400);
+EXEC @run N''SELECT @out = file_id FROM sys.database_files WHERE name = @fn;'', N''@fn sysname, @out int OUTPUT'', @fn=@file_name, @out=@file_id OUTPUT;
+SELECT @free_mb = vs.available_bytes / 1048576, @keep_mb = vs.total_bytes / 1048576 / 10 FROM sys.dm_os_volume_stats(@db_id, @file_id) vs;
+SELECT @keep_mb = MIN(x.mb) FROM (VALUES (@keep_mb), (ISNULL(TRY_CONVERT(bigint, (SELECT config_value FROM adba.config WHERE config_key = N''backup_min_free_mb'')), 5120))) x (mb);
+IF @free_mb - (@new_size_mb - @cur_mb) < @keep_mb
+BEGIN
+    SET @msg = CONCAT(N''grow_file: refused, because only '', @free_mb, N'' MB is free on the disk and '', @keep_mb, N'' MB must stay free'');
+    THROW 50025, @msg, 1;
+END;
 SET @before_snapshot = N''{"action":"grow_file","file":"'' + @file_name + N''","prior_size_mb":'' + CAST(@cur_mb AS nvarchar(20)) + N''}'';
 -- ALTER DATABASE MODIFY FILE: identifiers QUOTENAME''d; size is a validated int built into the
 -- statement (typed int, cannot inject). Run in master scope (ALTER DATABASE is instance-scoped).
@@ -408,4 +418,23 @@ UPDATE [adba].[action_catalog]
        [modified_utc] = SYSUTCDATETIME(), [modified_by] = SUSER_SNAME()
  WHERE [action_code] = N'kill_blocker'
    AND [script_template] NOT LIKE N'%@blocker_login_time%';
+GO
+
+-- UPGRADE: growing a file now leaves room on the disk.
+UPDATE [adba].[action_catalog]
+   SET [script_template] = REPLACE([script_template], N'SET @before_snapshot = N''{"action":"grow_file","file":"''',
+N'-- Leave room on the disk: backup_min_free_mb, or a tenth of the disk where that is less.
+DECLARE @free_mb bigint, @keep_mb bigint, @file_id int, @db_id int = DB_ID(@database_name), @msg nvarchar(400);
+EXEC @run N''SELECT @out = file_id FROM sys.database_files WHERE name = @fn;'', N''@fn sysname, @out int OUTPUT'', @fn=@file_name, @out=@file_id OUTPUT;
+SELECT @free_mb = vs.available_bytes / 1048576, @keep_mb = vs.total_bytes / 1048576 / 10 FROM sys.dm_os_volume_stats(@db_id, @file_id) vs;
+SELECT @keep_mb = MIN(x.mb) FROM (VALUES (@keep_mb), (ISNULL(TRY_CONVERT(bigint, (SELECT config_value FROM adba.config WHERE config_key = N''backup_min_free_mb'')), 5120))) x (mb);
+IF @free_mb - (@new_size_mb - @cur_mb) < @keep_mb
+BEGIN
+    SET @msg = CONCAT(N''grow_file: refused, because only '', @free_mb, N'' MB is free on the disk and '', @keep_mb, N'' MB must stay free'');
+    THROW 50025, @msg, 1;
+END;
+SET @before_snapshot = N''{"action":"grow_file","file":"'''),
+       [modified_utc] = SYSUTCDATETIME(), [modified_by] = SUSER_SNAME()
+ WHERE [action_code] = N'grow_file'
+   AND [script_template] NOT LIKE N'%must stay free%';
 GO

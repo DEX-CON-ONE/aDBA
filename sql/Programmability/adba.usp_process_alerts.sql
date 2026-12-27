@@ -153,7 +153,8 @@ BEGIN
         ORDER BY CASE WHEN m.check_id = r.check_id THEN 0 ELSE 1 END
     ) AS m
     WHERE r.rn = 1
-      AND cfg.check_enabled = 1;   -- disabled checks never alert / never "recover"
+      AND cfg.check_enabled = 1    -- disabled checks never alert / never "recover"
+      AND NOT EXISTS (SELECT 1 FROM adba.vw_accepted_risk ar WHERE ar.check_id = r.check_id);
 
     DECLARE @check_id BIGINT, @canon_ref VARCHAR (8), @severity NVARCHAR (12),
             @tier NVARCHAR (12), @action_code NVARCHAR (64), @detects NVARCHAR (512),
@@ -221,8 +222,8 @@ BEGIN
                 WHERE ra.sql_instance = @sql_instance
                   AND (ra.trigger_ref = @trigger_ref
                        OR LEFT(ra.trigger_ref, LEN(@trigger_ref) + 1) = @trigger_ref + N':')
-                  AND ra.started_utc > DATEADD(MINUTE, -@cycle_min, SYSUTCDATETIME())
-                ORDER BY ra.started_utc DESC, ra.audit_id DESC;
+                  AND ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(MINUTE, -@cycle_min, SYSUTCDATETIME())
+                ORDER BY ISNULL(ra.completed_utc, ra.started_utc) DESC, ra.audit_id DESC;
 
                 IF @mod_outcome = N'success'
                 BEGIN

@@ -8,7 +8,7 @@ Short orientation for anyone changing this repository, whether a person or a cod
 aDBA is an automated DBA for SQL Server. It watches an instance, explains what it finds, fixes
 the safe things inside a maintenance window, and asks a person before doing anything risky.
 The engine is T-SQL deployed as one DACPAC. PowerShell installs it, sends notifications and
-serves the approval page.
+serves the app.
 
 ## Where things are
 
@@ -19,7 +19,7 @@ serves the approval page.
 | `sql/Tables`, `sql/Programmability` | aDBA's own objects, in the `adba` schema |
 | `sql/Scripts/PostDeploy` | Idempotent seed data: checks, actions, routes, settings |
 | `sql/dbo` | Embedded SQLWATCH objects. Treat as vendored; see [VENDORED.md](VENDORED.md) |
-| `scripts` | Audit, reports, configuration, notification sender, approval endpoint |
+| `scripts` | Audit, reports, configuration, notification sender, the app (`Start-aDBAApp.ps1`) |
 | `scripts/secure` | The secret-scan and PSScriptAnalyzer gates |
 | `tests` | tSQLt suite, Pester tests, browser tests |
 | `demo` | A scripted end-to-end demo on a separate `aDBA_demo` database |

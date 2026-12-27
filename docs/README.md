@@ -4,6 +4,7 @@ New here? Read the [project README](../README.md), then the [Quick Start](../QUI
 
 ## Using aDBA
 
+- [The app](../QUICKSTART.md#5-open-the-app): health, changes, activity and settings in one place, and [how to keep it running](notification-fabric-impl.md#5-operational-install)
 - [What aDBA checks](check-catalog-impl.md): all 37 checks, their thresholds and why they exist
 - [What aDBA can fix](action-catalog-impl.md): each action, its safety tier and its guards
 - [Notifications and approvals](notification-fabric-impl.md): email, Teams, Slack, Discord, paging, and Linux or Managed Instance setups

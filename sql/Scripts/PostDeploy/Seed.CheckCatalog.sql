@@ -492,7 +492,6 @@ WHEN MATCHED AND ISNULL(tgt.user_modified, 0) = 0 THEN
                tgt.check_frequency_minutes = src.freq,
                tgt.check_threshold_warning = src.warn,
                tgt.check_threshold_critical = src.crit,
-               tgt.check_enabled = 1,
                tgt.ignore_flapping = 0,
                tgt.expand_by = N'Database',
                tgt.template_enabled = 1,

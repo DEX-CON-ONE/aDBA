@@ -4,6 +4,7 @@ aDBAReportHtml.psm1
 Shared HTML rendering for the two static dashboards:
   * Export-aDBAReport.ps1       one instance  -> ConvertTo-HealthReportHtml
   * Export-aDBAFleetReport.ps1  many instances -> ConvertTo-FleetReportHtml
+The app (aDBAAppPages.psm1) uses the same page frame, styles and words.
 
 Pure functions: no SQL, no file access, no network. Every page is ONE self-contained
 file with inline CSS and inline SVG, zero JavaScript and zero external assets, so it can be
@@ -91,6 +92,11 @@ details { margin-top:14px; } summary { cursor:pointer; color:var(--link); font-s
 .srv ul { margin:0; padding:0; list-style:none; font-size:14px; } .srv li { display:flex; gap:8px; align-items:baseline; } .srv li .mk { width:10px; height:10px; }
 .srv.down .ring { opacity:.5; }
 .foot { margin-top:36px; font-size:13px; color:var(--muted); }
+.nav { background:#0b1220; border-bottom:1px solid #26334a; } .nav-in { max-width:1160px; margin:0 auto; padding:0 24px; display:flex; flex-wrap:wrap; gap:0 6px; align-items:center; }
+.nav a { color:#c5d0dd; text-decoration:none; padding:10px 12px; border-bottom:3px solid transparent; font-size:15px; } .nav a:hover { color:#fff; }
+.nav a[aria-current] { color:#fff; border-color:#22c55e; font-weight:600; } .nav .n { background:#fbb315; color:#111a24; border-radius:10px; padding:1px 8px; font-size:12px; font-weight:700; margin-left:4px; }
+.nav .who { margin-left:auto; display:flex; gap:12px; align-items:center; font-size:13px; color:#9fadbf; padding:6px 0; }
+.done { list-style:none; margin:6px 0 0; padding:0; font-size:14px; }
 @media (max-width:860px) { .hero { grid-template-columns:auto 1fr; } .hero .t { grid-column:1/-1; } .srv { grid-template-columns:80px 1fr; } .srv > :nth-child(n+3) { grid-column:1/-1; } }
 @media (max-width:560px) { .wrap { padding:20px 14px 40px; } .hero { grid-template-columns:1fr; } .item { grid-template-columns:1fr; } .item .age { text-align:left; } .item .age b { display:inline; } }
 @media print { .top { background:none; color:#000; } .panel { break-inside:avoid; } }
@@ -205,6 +211,143 @@ $script:NextSteps = @{
     M1 = 'Read the notes for the latest cumulative update and plan a patching window.'
 }
 
+# What each fix is called, what it does and whether it can be undone, for a person deciding about it.
+# action_catalog.is_reversible says only that the engine records the state before a fix.
+$script:Actions = @{
+    clear_single_plan = @('Clear one cached query plan', 'Removes one plan from memory, so SQL Server builds a new one the next time that query runs.', 'There is nothing to undo.')
+    cycle_errorlog    = @('Start a new SQL Server error log', 'Closes the current error log file and starts a new one. The old file is kept.', 'There is nothing to undo.')
+    fix_config_drift  = @('Set the server and database options to best practice', 'Sets MAXDOP and the cost threshold on the server, and turns off auto-shrink and auto-close and sets page verify on databases, where they differ. Changing MAXDOP empties the plan cache, so queries can be slower for a few minutes.', 'It can be undone by hand: every old value is recorded first.')
+    grow_file         = @('Grow a database file', 'Makes a data or log file larger in one planned step, so it does not have to grow while people are working.', 'A file can be shrunk again, but that is slow and a separate decision.')
+    index_rebuild     = @('Rebuild an index', 'Rebuilds or reorganises one fragmented index. A rebuild can block people who use the table while it runs.', 'There is nothing to undo: the data does not change, and the index definition is recorded first.')
+    kill_blocker      = @('End a blocking session', 'Disconnects the session that others are waiting for. Its unfinished work is undone, and its user may see an error.', 'It cannot be undone: the unfinished work of that session is lost.')
+    remove_crash_dumps = @('Delete old crash dumps', 'Deletes SQL Server crash dump files that are more than 7 days old and keeps the newest two for diagnosis.', 'It cannot be undone: the files are deleted.')
+    repair_corruption = @('Deal with corruption', 'aDBA never repairs damaged data by itself, because a repair can lose data. A person has to confirm a good backup and plan a restore.', '')
+    retry_job         = @('Run a failed job again', 'Starts a failed SQL Server Agent maintenance job once more.', 'It cannot be undone once the job has started.')
+    run_backup        = @('Back up a database', 'Takes a full or log backup to the configured backup folder.', 'There is nothing to undo: it only adds a backup file.')
+    run_checkdb       = @('Check a database for corruption', 'Runs DBCC CHECKDB. It only reads, and uses disk and CPU while it runs.', 'There is nothing to undo.')
+    update_statistics = @('Update statistics', 'Refreshes the information SQL Server uses to plan queries on one table.', 'There is nothing to undo: the data does not change.')
+}
+
+# What a person can ask aDBA to do about a finding, from the health page.
+$script:AskFor = @{
+    B1 = @('run_backup&amp;backup_type=full', 'Request a backup'); B2 = @('run_backup&amp;backup_type=log', 'Request a log backup'); C1 = @('run_checkdb', 'Request an integrity check')
+}
+
+function Get-ReportActionTitle {
+    [CmdletBinding()]
+    param([object]$ActionCode)
+    if ($script:Actions.ContainsKey([string]$ActionCode)) { return $script:Actions[[string]$ActionCode][0] }
+    return [string]$ActionCode
+}
+
+function Get-ReportActionText {
+    [CmdletBinding()]
+    param([object]$ActionCode)
+    if ($script:Actions.ContainsKey([string]$ActionCode)) { return $script:Actions[[string]$ActionCode][1] }
+    return ''
+}
+
+function Get-ReportActionUndo {
+    [CmdletBinding()]
+    param([object]$ActionCode)
+    if ($script:Actions.ContainsKey([string]$ActionCode)) { return $script:Actions[[string]$ActionCode][2] }
+    return ''
+}
+
+function Get-ReportTargetText {
+    <# 'chk:J1:Sales.dbo.Orders' -> 'Sales.dbo.Orders'; empty when the check names no target. #>
+    [CmdletBinding()]
+    param([object]$TriggerRef)
+    return ([string]$TriggerRef -replace '^(chk:[^:]*:?|manual:[^:]*:)', '')
+}
+
+function Get-ReportCancelWord {
+    <# aDBA closes a change as cancelled for reasons of its own too, and starts the note with which. #>
+    [CmdletBinding()]
+    param([object]$Note)
+    if ([string]$Note -match '^(Not needed|Withdrawn): ') { return $Matches[1] }
+    return 'Cancelled'
+}
+
+function Get-ReportChangeLine {
+    <# One line on what aDBA did or plans about a finding, from a Get-aDBAHealthData change row. #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][System.Data.DataRow]$Row, [datetime]$Now, [string]$LinkBase)
+    $ended = Get-ReportField -Row $Row -Name 'closed_utc'
+    $ago = ''
+    if ($null -ne $ended) { $ago = ' ' + (Format-ReportAge -Minutes ($Now - [datetime]$ended).TotalMinutes) + ' ago' }
+    $note = Get-ReportHtmlText -Value (Get-ReportField -Row $Row -Name 'closed_note')
+    $by = ([string](Get-ReportField -Row $Row -Name 'closed_by')) -replace '^approver:', ''
+    $word = ''; $after = ''
+    switch ([string]$Row['state']) {
+        'awaiting_approval' { $word = 'Waiting for a decision' }
+        'planned' {
+            $word = 'Planned'; $after = ', in the next maintenance window'
+            if ("$(Get-ReportField -Row $Row -Name 'must_wait')" -in 'False', '0') { $after = ', within a few minutes' }
+        }
+        'scheduled' { $word = 'Scheduled'; $after = '.' }
+        'implementing' { $word = 'Running now' }
+        'implemented' { $word = 'Done' + $ago }
+        'failed' { $word = 'Failed' + $ago; if ($note) { $after = '. ' + $note }
+            $retry = Get-ReportField -Row $Row -Name 'retry_utc'
+            if ($null -ne $retry -and [datetime]$retry -gt $Now) { $after = $after.TrimEnd('.') + '. aDBA leaves this database alone until ' + (Format-ReportTime -Value $retry) + ' UTC, and then tries again if it is still needed' }
+        }
+        'rejected' { $word = 'Denied' + $ago; if ($by) { $after = ' by ' + (Get-ReportHtmlText -Value $by) } }
+        'cancelled' { $word = (Get-ReportCancelWord -Note $note) + $ago; $note = $note -replace '^(Not needed|Withdrawn): ', ''; if ($note) { $after = '. ' + $note } }
+        default { $word = [string]$Row['state'] }
+    }
+    $what = Get-ReportHtmlText -Value (Get-ReportActionTitle -ActionCode $Row['action_code'])
+    $id = Get-ReportField -Row $Row -Name 'change_id'
+    if ($LinkBase -and $null -ne $id) { $what = '<a href="' + $LinkBase + [long]$id + '">' + $what + '</a>' }
+    $target = Get-ReportTargetText -TriggerRef $Row['trigger_ref']
+    if ($target) { $what += ', ' + (Get-ReportHtmlText -Value $target) }
+    return '<li><b>' + $word + ':</b> ' + $what + $after.TrimEnd('.') + '.</li>'
+}
+
+function Get-ReportOverdueText {
+    <# Names the databases behind an overdue backup or integrity check, worst first. #>
+    [CmdletBinding()]
+    param([string]$CanonRef, [System.Data.DataTable]$Protection)
+    $spec = @{ B1 = @('full_age_min', 1500); B2 = @('log_age_min', 120); C1 = @('checkdb_age_min', 10080) }
+    if ($null -eq $Protection -or -not $spec.ContainsKey($CanonRef)) { return '' }
+    $column = $spec[$CanonRef][0]
+    $late = @(foreach ($r in $Protection.Rows) {
+        if ([string]$r['state_desc'] -ne 'ONLINE' -or ($CanonRef -ne 'C1' -and -not [bool]$r['takes_backups'])) { continue }
+        if ($CanonRef -eq 'B2' -and [string]$r['recovery_model_desc'] -ne 'FULL') { continue }
+        $age = Get-ReportField -Row $r -Name $column
+        if ($null -eq $age -or [long]$age -gt $spec[$CanonRef][1]) {
+            [pscustomobject]@{ Name = [string]$r['name']; Age = $(if ($null -eq $age) { [long]::MaxValue } else { [long]$age }) }
+        }
+    })
+    if ($late.Count -eq 0) { return '' }
+    $text = (@($late | Sort-Object -Property @{ Expression = 'Age'; Descending = $true }, Name | Select-Object -First 5 | ForEach-Object {
+        $_.Name + $(if ($_.Age -eq [long]::MaxValue) { ' (never)' } else { ' (' + (Format-ReportAge -Minutes $_.Age) + ' ago)' }) }) -join ', ')
+    if ($late.Count -gt 5) { $text += " and $($late.Count - 5) more" }
+    return $text
+}
+
+function Get-ReportProtectionHtml {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][System.Data.DataTable]$Protection)
+    $enc = { param($v) Get-ReportHtmlText -Value $v }
+    $age = { param($v) if ($null -eq $v) { '<b>never</b>' } else { (Format-ReportAge -Minutes $v) + ' ago' } }
+    $sb = [System.Text.StringBuilder]::new()
+    [void]$sb.Append('<h2>Databases (' + $Protection.Rows.Count + ')</h2><div class="panel scroll"><table><thead><tr><th>Database</th><th>Recovery</th><th class="num">Size</th><th>Last full backup</th><th>Last log backup</th><th>Last clean integrity check</th></tr></thead><tbody>')
+    foreach ($r in $Protection.Rows) {
+        $size = Get-ReportField -Row $r -Name 'size_mb'
+        $sizeText = ''; if ($null -ne $size) { $sizeText = (Format-ReportNumber -Value $size) + ' MB' }
+        $name = '<b>' + (& $enc $r['name']) + '</b>'
+        if ([string]$r['state_desc'] -ne 'ONLINE') { $name += ' <span class="ref">' + (& $enc ([string]$r['state_desc']).ToLowerInvariant().Replace('_', ' ')) + '</span>' }
+        elseif ([bool]$r['is_secondary']) { $name += ' <span class="ref">secondary copy</span>' }
+        $full = & $age (Get-ReportField -Row $r -Name 'full_age_min'); $log = & $age (Get-ReportField -Row $r -Name 'log_age_min')
+        if ([string]$r['recovery_model_desc'] -eq 'SIMPLE') { $log = 'not needed' }
+        [void]$sb.Append('<tr><td>' + $name + '</td><td>' + (& $enc ([string]$r['recovery_model_desc']).ToLowerInvariant().Replace('_', ' ')) + '</td><td class="num nw">' + $sizeText +
+            '</td><td>' + $full + '</td><td>' + $log + '</td><td>' + (& $age (Get-ReportField -Row $r -Name 'checkdb_age_min')) + '</td></tr>')
+    }
+    [void]$sb.Append('</tbody></table></div>')
+    return $sb.ToString()
+}
+
 function Get-ReportScore {
     <# Same deductions as adba.usp_health_report result set 1. #>
     [CmdletBinding()]
@@ -300,20 +443,22 @@ function Get-ReportTrendHtml {
 }
 
 function Get-ReportPageStart {
+    <# Everything up to the page's own content. NavHtml and ExtraCss are trusted, ready-made markup. #>
     [CmdletBinding()]
-    param([string]$Title, [string]$Strapline, [string]$When, [int]$RefreshSeconds = 0)
-    $refresh = ''
+    param([string]$Title, [string]$Strapline, [string]$When, [int]$RefreshSeconds = 0, [string]$NavHtml, [string]$ExtraCss)
+    $refresh = ''; $updated = ''
+    if ($When) { $updated = '<div class="when">Updated ' + (Get-ReportHtmlText -Value $When) + ' UTC</div>' }
     if ($RefreshSeconds -gt 0) { $refresh = '<meta http-equiv="refresh" content="' + $RefreshSeconds + '">' }
     return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' + $refresh +
-        '<title>' + (Get-ReportHtmlText -Value $Title) + '</title><style>' + $script:Css + '</style></head><body>' +
+        '<title>' + (Get-ReportHtmlText -Value $Title) + '</title><style>' + $script:Css + $ExtraCss + '</style></head><body>' +
         '<header class="top"><div class="top-in"><div class="brand">a<b>DBA</b><span>' + (Get-ReportHtmlText -Value $Strapline) + '</span></div>' +
-        '<div class="when">Updated ' + (Get-ReportHtmlText -Value $When) + ' UTC</div></div></header><main class="wrap">'
+        $updated + '</div></header>' + $NavHtml + '<main class="wrap">'
 }
 
 function Get-ReportCheckGridHtml {
     <# One row per check, one column per day, showing the worst state seen that day. #>
     [CmdletBinding()]
-    param([Parameter(Mandatory = $true)][System.Data.DataTable]$History)
+    param([Parameter(Mandatory = $true)][System.Data.DataTable]$History, [switch]$HideRef)
     $days = @($History.Rows | ForEach-Object { ([datetime]$_['day_utc']).Date } | Sort-Object -Unique)
     $checks = [ordered]@{}
     foreach ($r in $History.Rows) {
@@ -335,7 +480,7 @@ function Get-ReportCheckGridHtml {
             if ($script:DomainNames.ContainsKey($domain)) { $name = $script:DomainNames[$domain] }
             [void]$sb.Append('<tr class="dom"><td colspan="' + ($days.Count + 1) + '">' + (Get-ReportHtmlText -Value $name) + '</td></tr>')
         }
-        [void]$sb.Append('<tr><td class="n">' + (Get-ReportHtmlText -Value $c.Title) + '<span class="ref">' + (Get-ReportHtmlText -Value $c.Ref) + '</span></td>')
+        [void]$sb.Append('<tr><td class="n">' + (Get-ReportHtmlText -Value $c.Title) + $(if (-not $HideRef) { '<span class="ref">' + (Get-ReportHtmlText -Value $c.Ref) + '</span>' }) + '</td>')
         foreach ($d in $days) {
             $cls = 'b b-none'; $text = 'did not run'
             if ($c.Days.ContainsKey($d)) {
@@ -371,7 +516,13 @@ function ConvertTo-HealthReportHtml {
         [object[]]$ScoreHistory,
         # Set when this server has stopped reporting: the page is then its last known state.
         [string]$StoppedNotice,
-        [switch]$Central
+        [switch]$Central,
+        # From Get-aDBAHealthData: what aDBA did about each finding, each database's backups, and the jobs that failed.
+        [System.Data.DataTable]$Changes,
+        [System.Data.DataTable]$Protection,
+        [System.Data.DataTable]$FailedJobs,
+        # Set by the app: NavHtml, ExtraCss, MessageHtml, CanAccept.
+        [hashtable]$App
     )
     $findings = $Data.Tables[1]; $remed = $Data.Tables[2]; $approvals = $Data.Tables[3]
     $enc = { param($v) Get-ReportHtmlText -Value $v }
@@ -385,7 +536,8 @@ function ConvertTo-HealthReportHtml {
 
     $sb = [System.Text.StringBuilder]::new()
     $add = { param($h) [void]$sb.Append($h) }
-    & $add (Get-ReportPageStart -Title "$DisplayName - aDBA" -Strapline 'SQL Server monitoring by SQLOPTIMISE' -When (Format-ReportTime -Value $now))
+    & $add (Get-ReportPageStart -Title "$DisplayName - aDBA" -Strapline $(if ($App) { 'Automated SQL Server DBA' } else { 'SQL Server monitoring by SQLOPTIMISE' }) -When (Format-ReportTime -Value $now) -NavHtml $(if ($App) { $App.NavHtml }) -ExtraCss $(if ($App) { $App.ExtraCss }))
+    if ($App) { & $add $App.MessageHtml }
     if ($FleetUrl) { & $add ('<a class="back" href="' + (& $enc $FleetUrl) + '">&larr; All servers</a>') }
 
     # Things that make the rest of the page less trustworthy come first.
@@ -407,7 +559,7 @@ function ConvertTo-HealthReportHtml {
         elseif ($live.Count -gt 1) { $title = "$($live.Count) fixes are waiting for your approval" }
         elseif ($approvals.Rows.Count -eq 1) { $title = '1 approval request expired without an answer' }
         else { $title = "$($approvals.Rows.Count) approval requests expired without an answer" }
-        $link = ''; if ($ApprovalsUrl -match '^https?://') { $link = ' <a href="' + (& $enc $ApprovalsUrl) + '">Review and decide</a>' }
+        $link = ''; if ($ApprovalsUrl -match '^(https?:/)?/') { $link = ' <a href="' + (& $enc $ApprovalsUrl) + '">Review and decide</a>' }
         [void]$notices.Append('<div class="notice warn"><div><strong>' + $title + '</strong><p>The oldest request was made ' +
             (Format-ReportAge -Minutes $approvals.Rows[0]['waiting_minutes']) + ' ago.' + $link + '</p></div></div>')
     }
@@ -441,6 +593,13 @@ function ConvertTo-HealthReportHtml {
             $reading = Get-ReportCheckReading -CanonRef $ref -Value (Get-ReportField -Row $r -Name 'check_value')
             # Versions without result set 7 also scored 9999 when no database used full recovery.
             if ($ref -eq 'B2' -and $Data.Tables.Count -lt 7 -and [double](Get-ReportField -Row $r -Name 'check_value') -ge 9999) { $reading = 'No log backup on record. This version also shows that when no database uses full recovery.' }
+            $overdue = Get-ReportOverdueText -CanonRef $ref -Protection $Protection
+            if ($overdue) { $reading = "Overdue: $overdue." }
+            if ($ref -eq 'G1' -and $FailedJobs -and $FailedJobs.Rows.Count -gt 0) {
+                $reading = 'Failed: ' + (@($FailedJobs.Rows | Select-Object -First 5 | ForEach-Object { [string]$_['name'] + ' (' + ([datetime]$_['failed_at']).ToString('d MMM HH:mm', [cultureinfo]::InvariantCulture) + ' server time)' }) -join ', ')
+                if ($FailedJobs.Rows.Count -gt 5) { $reading += " and $($FailedJobs.Rows.Count - 5) more" }
+                $reading += '.'
+            }
             if ($reading) { $reading = '<span class="val">' + (& $enc $reading) + '</span> ' }
             $age = ''
             $rowOk = Get-ReportField -Row $r -Name 'last_ok_utc'
@@ -452,47 +611,67 @@ function ConvertTo-HealthReportHtml {
             }
             $next = ''
             if ($script:NextSteps.ContainsKey($ref)) { $next = '<p class="next"><b>Next step:</b> ' + (& $enc $script:NextSteps[$ref]) + '</p>' }
+            # What aDBA did or plans about it. A check that runs per database only gets its own database's changes.
+            $about = @(if ($Changes) {
+                foreach ($c in $Changes.Rows) {
+                    $target = Get-ReportTargetText -TriggerRef $c['trigger_ref']
+                    if ([string]$c['canon_ref'] -eq $ref -and ($ref -notin 'D1', 'J1', 'J2' -or -not $target -or ([string]$r['check_name']).EndsWith($target.Split('.')[0]))) { $c }
+                }
+            })
+            $lines = @(foreach ($c in $about) { Get-ReportChangeLine -Row $c -Now $now -LinkBase $(if ($App) { '/changes/view?id=' }) })
+            $open = @($about | Where-Object { $null -eq (Get-ReportField -Row $_ -Name 'closed_utc') })
+            $fixed = @($about | Where-Object { [string]$_['state'] -eq 'implemented' -and [datetime]$_['closed_utc'] -gt [datetime]$r['last_evaluated_utc'] })
+            if ($fixed.Count -gt 0 -and $open.Count -eq 0) { $next = '<p class="next"><b>aDBA made a fix since this check last ran.</b> It is checking again; look back in a few minutes.</p>' }
+            elseif ($App -and $open.Count -eq 0 -and $script:AskFor.ContainsKey($ref)) { $next += '<p><a href="/changes/new?action=' + $script:AskFor[$ref][0] + '">' + $script:AskFor[$ref][1] + '</a></p>' }
+            if ($lines.Count -gt 0) { $next += '<ul class="done">' + ($lines[0..([math]::Min(3, $lines.Count) - 1)] -join '') + '</ul>' }
+            if ($App -and $App.CanAccept -and [string]$r['severity'] -ne 'Emergency' -and $null -ne (Get-ReportField -Row $r -Name 'check_id')) {
+                $next += '<p><a href="/risk?check=' + [long]$r['check_id'] + '">Accept this risk</a></p>'
+            }
             & $add ('<article class="item"><div>' + (Get-ReportSeverityHtml -Severity ([string]$r['severity'])) + '</div><div><h3>' + (& $enc (Get-ReportCheckTitle -CheckName $r['check_name'] -CanonRef $ref)) +
-                '<span class="ref">' + (& $enc $ref) + '</span></h3><p>' + $reading + 'Risk: ' + (& $enc $r['detects']) + '. Checked ' + (Format-ReportTime -Value $r['last_evaluated_utc']) + ' UTC.</p>' + $next + '</div><div class="age">' + $age + '</div></article>')
+                $(if (-not $App) { '<span class="ref">' + (& $enc $ref) + '</span>' }) + '</h3><p>' + $reading + 'Risk: ' + (& $enc $r['detects']) + '. Checked ' + (Format-ReportTime -Value $r['last_evaluated_utc']) + ' UTC.</p>' + $next + '</div><div class="age">' + $age + '</div></article>')
         }
         & $add '</div>'
     }
 
-    # Approvals
-    if ($approvals.Rows.Count -gt 0) {
+    if ($Protection -and $Protection.Rows.Count -gt 0) { & $add (Get-ReportProtectionHtml -Protection $Protection) }
+
+    # Approvals. The app has a page for them.
+    if (-not $App -and $approvals.Rows.Count -gt 0) {
         & $add '<h2>Waiting for approval</h2><div class="panel scroll"><table><thead><tr><th>Severity</th><th>Request</th><th>Action</th><th>Waiting</th></tr></thead><tbody>'
         foreach ($r in $approvals.Rows) {
             $expired = ''; $exp = Get-ReportField -Row $r -Name 'expires_utc'
             if ($null -ne $exp -and [datetime]$exp -lt $now) { $expired = '<br><span class="ref" style="margin:0">expired ' + (Format-ReportTime -Value $exp) + '</span>' }
-            & $add ('<tr><td>' + (Get-ReportSeverityHtml -Severity ([string]$r['incident_severity'])) + '</td><td>' + (& $enc $r['incident_summary']) + '</td><td>' + (& $enc $r['action_code']) + '</td><td class="nw">' + (Format-ReportAge -Minutes $r['waiting_minutes']) + $expired + '</td></tr>')
+            & $add ('<tr><td>' + (Get-ReportSeverityHtml -Severity ([string]$r['incident_severity'])) + '</td><td>' + (& $enc $r['incident_summary']) + '</td><td>' + (& $enc (Get-ReportActionTitle -ActionCode $r['action_code'])) + '</td><td class="nw">' + (Format-ReportAge -Minutes $r['waiting_minutes']) + $expired + '</td></tr>')
         }
         & $add '</tbody></table></div>'
     }
 
     # Every check, by day
-    if ($hasHistory) { & $add ('<h2>Every check, day by day</h2><div class="panel"><p class="cap">Each bar is the worst level that day. The level is how far a check went past its limit; the severity in the list above is how much that check matters.</p>' + (Get-ReportCheckGridHtml -History $History) + '</div>') }
+    if ($hasHistory) { & $add ('<h2>Every check, day by day</h2><div class="panel">' + $(if ($App) { '<details style="margin:0"><summary>Show the last 14 days</summary>' }) + '<p class="cap">Each bar is the worst level that day. The level is how far a check went past its limit; the severity in the list above is how much that check matters.</p>' + (Get-ReportCheckGridHtml -History $History -HideRef:([bool]$App)) + $(if ($App) { '</details>' }) + '</div>') }
 
-    # Automatic fixes: grouped, because one failing job can write dozens of identical rows.
-    & $add '<h2>Automatic fixes</h2><div class="panel">'
-    if ($remed.Rows.Count -eq 0) { & $add '<p class="empty">aDBA did not attempt any fixes in this period.</p>' }
-    else {
-        & $add '<div class="scroll"><table><thead><tr><th>Action</th><th>Triggered by</th><th class="num">Attempts</th><th>Outcomes</th><th>Latest (UTC)</th><th>Latest message</th></tr></thead><tbody>'
-        $groups = $remed.Rows | Group-Object -Property { [string]$_['action_code'] + '|' + [string]$_['trigger_ref'] } | Sort-Object -Property Count -Descending
-        foreach ($g in $groups) {
-            $latest = $g.Group[0]
-            $out = @($g.Group | Group-Object -Property { [string]$_['outcome'] } | Sort-Object -Property Count -Descending | ForEach-Object { "$($_.Count) $($_.Name)" }) -join ', '
-            $err = @($g.Group | ForEach-Object { Get-ReportField -Row $_ -Name 'error_text' } | Where-Object { $_ }) | Select-Object -First 1
-            & $add ('<tr><td class="nw">' + (& $enc $latest['action_code']) + '</td><td>' + (& $enc ([string]$latest['trigger_ref'] -replace '^chk:', '')) + '</td><td class="num">' + $g.Count + '</td><td>' + (& $enc $out) + '</td><td class="nw">' + (Format-ReportTime -Value $latest['started_utc']) + '</td><td>' + (& $enc $err) + '</td></tr>')
+    # Automatic fixes: grouped, because one failing job can write dozens of identical rows. The app has a page for them.
+    if (-not $App) {
+        & $add '<h2>Automatic fixes</h2><div class="panel">'
+        if ($remed.Rows.Count -eq 0) { & $add '<p class="empty">aDBA did not attempt any fixes in this period.</p>' }
+        else {
+            & $add '<div class="scroll"><table><thead><tr><th>Action</th><th>Triggered by</th><th class="num">Attempts</th><th>Outcomes</th><th>Latest (UTC)</th><th>Latest message</th></tr></thead><tbody>'
+            $groups = $remed.Rows | Group-Object -Property { [string]$_['action_code'] + '|' + [string]$_['trigger_ref'] } | Sort-Object -Property Count -Descending
+            foreach ($g in $groups) {
+                $latest = $g.Group[0]
+                $out = @($g.Group | Group-Object -Property { [string]$_['outcome'] } | Sort-Object -Property Count -Descending | ForEach-Object { "$($_.Count) $($_.Name)" }) -join ', '
+                $err = @($g.Group | ForEach-Object { Get-ReportField -Row $_ -Name 'error_text' } | Where-Object { $_ }) | Select-Object -First 1
+                & $add ('<tr><td class="nw">' + (& $enc (Get-ReportActionTitle -ActionCode $latest['action_code'])) + '</td><td>' + (& $enc ([string]$latest['trigger_ref'] -replace '^chk:', '')) + '</td><td class="num">' + $g.Count + '</td><td>' + (& $enc $out) + '</td><td class="nw">' + (Format-ReportTime -Value $latest['started_utc']) + '</td><td>' + (& $enc $err) + '</td></tr>')
+            }
+            & $add ('</tbody></table></div><details><summary>Show all ' + $remed.Rows.Count + ' attempts</summary><div class="scroll"><table><thead><tr><th>Started (UTC)</th><th>Action</th><th>Tier</th><th>Outcome</th><th>By</th><th class="num">Took</th></tr></thead><tbody>')
+            foreach ($r in $remed.Rows) {
+                $took = 'not recorded'
+                if ($null -ne (Get-ReportField -Row $r -Name 'completed_utc')) { $took = (Format-ReportNumber -Value $r['duration_ms']) + ' ms' }
+                & $add ('<tr><td class="nw">' + (Format-ReportTime -Value $r['started_utc']) + '</td><td>' + (& $enc (Get-ReportActionTitle -ActionCode $r['action_code'])) + '</td><td>' + (& $enc $r['tier']) + '</td><td>' + (& $enc $r['outcome']) + '</td><td>' + (& $enc $r['actor']) + '</td><td class="num nw">' + $took + '</td></tr>')
+            }
+            & $add '</tbody></table></div></details>'
         }
-        & $add ('</tbody></table></div><details><summary>Show all ' + $remed.Rows.Count + ' attempts</summary><div class="scroll"><table><thead><tr><th>Started (UTC)</th><th>Action</th><th>Tier</th><th>Outcome</th><th>By</th><th class="num">Took</th></tr></thead><tbody>')
-        foreach ($r in $remed.Rows) {
-            $took = 'not recorded'
-            if ($null -ne (Get-ReportField -Row $r -Name 'completed_utc')) { $took = (Format-ReportNumber -Value $r['duration_ms']) + ' ms' }
-            & $add ('<tr><td class="nw">' + (Format-ReportTime -Value $r['started_utc']) + '</td><td>' + (& $enc $r['action_code']) + '</td><td>' + (& $enc $r['tier']) + '</td><td>' + (& $enc $r['outcome']) + '</td><td>' + (& $enc $r['actor']) + '</td><td class="num nw">' + $took + '</td></tr>')
-        }
-        & $add '</tbody></table></div></details>'
+        & $add '</div>'
     }
-    & $add '</div>'
 
     # aDBA's own state
     & $add '<h2>How aDBA itself is doing</h2><div class="panel"><dl class="facts">'
@@ -521,6 +700,10 @@ function ConvertTo-HealthReportHtml {
         & $add '</ul>'
     }
     & $add '</div>'
+    if ($App) {
+        & $add '</main></body></html>'
+        return $sb.ToString()
+    }
     & $add ('<p class="foot">Read-only snapshot by ' + (& $enc $Brand.ProductName) + $(if ($Central) { ', from the summary this server sent. <a href' } else { '. No data left this machine. <a href' }) + '="' + (& $enc $Brand.QuickStartUrl) + '">Quick start and check catalogue</a></p></main></body></html>')
     return $sb.ToString()
 }
@@ -612,4 +795,5 @@ function ConvertTo-FleetReportHtml {
     return $sb.ToString()
 }
 
-Export-ModuleMember -Function ConvertTo-HealthReportHtml, ConvertTo-FleetReportHtml, Get-ReportScoreHistory, Get-ReportScore, Get-ReportCheckTitle, Get-ReportCheckReading, Format-ReportAge, Get-ReportField
+Export-ModuleMember -Function ConvertTo-HealthReportHtml, Get-ReportHtmlText, Format-ReportTime, Format-ReportNumber, Get-ReportSeverityHtml, Get-ReportPageStart,
+    Get-ReportActionTitle, Get-ReportActionText, Get-ReportActionUndo, Get-ReportTargetText, Get-ReportCancelWord, ConvertTo-FleetReportHtml, Get-ReportScoreHistory, Get-ReportScore, Get-ReportCheckTitle, Get-ReportCheckReading, Format-ReportAge, Get-ReportField

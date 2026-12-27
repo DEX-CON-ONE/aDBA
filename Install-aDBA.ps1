@@ -447,8 +447,18 @@ function Invoke-aDBAPreflight {
 # -----------------------------------------------------------------------------
 # 2. Publish the DACPAC (sqlpackage or dbatools).
 # -----------------------------------------------------------------------------
+# A first install sets the options aDBA wants on its database (recovery model, snapshot
+# isolation, Service Broker). An upgrade leaves them alone: a publish would otherwise undo what
+# the DBA has set since, such as FULL recovery, Query Store or accelerated database recovery.
+function Test-aDBAAlreadyInstalled {
+    $found = Invoke-aDBAQuery -TargetDb 'master' -SqlParameters @{ name = "[$($Database.Replace(']', ']]'))].adba.config" } -Query 'SELECT installed = CASE WHEN OBJECT_ID(@name) IS NULL THEN 0 ELSE 1 END;'
+    return [int]@($found)[0].installed -eq 1
+}
+
 function Publish-aDBADacpac {
     param([string]$Dacpac)
+
+    $setOptions = -not (Test-aDBAAlreadyInstalled)
 
     if ($UseDbatools) {
         Write-Step "[2/7] Publishing DACPAC via dbatools (Publish-DbaDacPackage) -> $SqlInstance/$Database"
@@ -457,6 +467,8 @@ function Publish-aDBADacpac {
         $splat['Path'] = $Dacpac
         $splat['Database'] = $Database
         $splat['Confirm'] = $false
+        $splat['DacOption'] = New-DbaDacOption -Type Dacpac -Action Publish
+        $splat['DacOption'].DeployOptions.ScriptDatabaseOptions = $setOptions
         Publish-DbaDacPackage @splat | Out-Null
         return
     }
@@ -470,6 +482,7 @@ function Publish-aDBADacpac {
     $spArgs.Add("/SourceFile:$Dacpac")
     $spArgs.Add('/p:BlockOnPossibleDataLoss=true')
     $spArgs.Add('/p:CreateNewDatabase=false')
+    $spArgs.Add("/p:ScriptDatabaseOptions=$setOptions")
 
     if (-not $SqlCredential) {
         # Windows auth: plain target args, with the same certificate rule as every connection.
@@ -676,16 +689,9 @@ function Set-aDBARemediationPosture {
     $modeDescription = 'Global remediation posture: detect_only | approval | auto_within_windows (managed by Install-aDBA.ps1 / Set-aDBAConfig.ps1).'
 
     if ($DetectionOnly) {
-        $flipped = @(Invoke-aDBAQuery -Query "SELECT action_code FROM adba.action_catalog WHERE tier = N'SAFE_AUTO' AND enabled = 1")
-        if ($PSCmdlet.ShouldProcess("$SqlInstance/$Database", "Disable $($flipped.Count) enabled SAFE_AUTO action(s) in adba.action_catalog (detection-only posture)")) {
-            [void](Invoke-aDBANonQuery -Query "UPDATE adba.action_catalog SET enabled = 0, modified_utc = SYSUTCDATETIME(), modified_by = SUSER_SNAME() WHERE tier = N'SAFE_AUTO' AND enabled = 1")
-            if ($flipped.Count -gt 0) {
-                Write-Host ("    disabled SAFE_AUTO actions: {0}" -f (($flipped | ForEach-Object { $_.action_code }) -join ', '))
-            } else {
-                Write-Host "    no enabled SAFE_AUTO actions found (already detection-only)"
-            }
+        if ($PSCmdlet.ShouldProcess("$SqlInstance/$Database", 'Switch every automatic fix off (detection-only posture)')) {
+            [void](Invoke-aDBANonQuery -Query "EXEC adba.usp_set_remediation_mode @mode = N'detect_only';")
         }
-        Set-aDBAConfig -Key 'remediation_mode' -Value 'detect_only' -Description $modeDescription
         Write-Host @"
 REMEDIATION POSTURE: detect_only
   aDBA will DETECT and ALERT only. All 7 SAFE_AUTO actions are disabled in
@@ -1093,10 +1099,13 @@ function Write-aDBAWhatNow {
     Write-Host @"
 ================================ WHAT NOW =====================================
 $firstTick
-   - See findings:      SELECT * FROM [$Database].dbo.sqlwatch_meta_check ORDER BY last_check_status_change_date DESC;
+   - See findings:      SELECT * FROM [$Database].dbo.sqlwatch_meta_check ORDER BY last_status_change_date DESC;
    - See remediations:  SELECT TOP 50 * FROM [$Database].adba.remediation_audit ORDER BY audit_id DESC;
    - Adaptive checks (PLE, waits, regression...) mature over ~14 days of baselines;
      the static checks (backups, corruption, config drift...) report immediately.
+ Open the app:          ./scripts/Set-aDBAApprover.ps1 -Name <you> -Role admin      (once, asks for a password)
+                        ./scripts/Start-aDBAApp.ps1 -SqlInstance '$SqlInstance'
+                        then http://localhost:8615/ : health, changes, activity and settings
  Verify the install:    ./tools/Verify-Install.ps1 -SqlInstance '$SqlInstance' [-SqlCredential ...]
  See / change config:   ./scripts/Get-aDBAConfig.ps1 -SqlInstance '$SqlInstance'
  Current posture:       $Posture (see above)

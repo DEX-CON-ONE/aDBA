@@ -16,7 +16,7 @@ for the SSDT/DACPAC project.
 | **PowerShell tests** | Pester 4.10.1 (`tests/*.Tests.ps1`) in PowerShell 7 on Linux and Windows, and in Windows PowerShell 5.1 | Any test fails, or none run. |
 | **Central view** | Three real instances (`tests/sql/Invoke-CentralViewTest.ps1`) | A summary, a refusal, a stopped-server alert or a recovery does not behave as [described](central-view.md), with SQL Server 2022 as the central server and 2022 and 2019 reporting to it. |
 | **Central view (Windows)** | The same cases on two Windows instances, then `tests/windows/Invoke-WindowsCentralViewTest.ps1` | The guide's certificate steps, HTTPS without a proxy, sending by the scheduled job, or the key file's permissions do not work. |
-| **Browser tests** | Playwright (`tests/browser/`) against the real approval endpoint, in its own workflow (`browser-tests.yml`) | The endpoint does not start, or any test fails. |
+| **Browser tests** | Playwright (`tests/browser/`) against the real app, in its own workflow (`browser-tests.yml`) | The app does not start, or any test fails. |
 
 All of these are required; a red gate blocks the PR.
 

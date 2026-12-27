@@ -21,10 +21,8 @@
 --                                    24h with their outcome, newest first.
 --   4. Pending approvals / RFCs   — open adba.approval rows (status='pending') joined
 --                                    to their adba.incident, oldest-first (longest
---                                    waiting human decision first). "RFC" here means
---                                    an APPROVAL-tier remediation request — nothing
---                                    writes adba.change_request yet, so this is the
---                                    current RFC surface.
+--                                    waiting human decision first). Every change, decided
+--                                    or not, is in adba.change_request.
 --   5. Baseline maturity %        — per ADR-012 adaptive metrics: how many of the
 --                                    instance's configured (metric_key, database_name)
 --                                    baseline grains have a computed adba.metric_baseline
@@ -121,7 +119,9 @@ BEGIN
         ORDER BY CASE WHEN cm.check_id = r.check_id THEN 0 ELSE 1 END
     ) AS m
     WHERE r.rn = 1
-      AND cfg.check_enabled = 1;   -- a disabled check contributes neither a finding nor a score deduction
+      AND cfg.check_enabled = 1    -- a disabled check contributes neither a finding nor a score deduction
+      -- nor does an accepted risk; result set 7 lists those
+      AND NOT EXISTS (SELECT 1 FROM adba.vw_accepted_risk ar WHERE ar.check_id = r.check_id);
 
     -- =========================================================================
     -- RESULT SET 1 — health score (same deterministic heuristic/shape as
@@ -179,7 +179,8 @@ BEGIN
         baseline_threshold = l.baseline_threshold,
         detects           = l.detects,
         last_evaluated_utc = l.snapshot_time,
-        severity_rank     = CASE l.severity WHEN N'Emergency' THEN 1 WHEN N'Critical' THEN 2 WHEN N'Warning' THEN 3 ELSE 4 END
+        severity_rank     = CASE l.severity WHEN N'Emergency' THEN 1 WHEN N'Critical' THEN 2 WHEN N'Warning' THEN 3 ELSE 4 END,
+        l.check_id
     FROM @latest l
     WHERE l.check_status IN ('WARNING', 'CRITICAL')
     ORDER BY severity_rank ASC, l.canon_ref ASC;
@@ -203,12 +204,13 @@ BEGIN
     FROM adba.remediation_audit ra
     WHERE ra.sql_instance = @sql_instance
       AND ra.started_utc >= DATEADD(HOUR, -@RemediationLookbackHours, @generated_utc)
+      -- 'success' without an end time means approved or queued. What happened then has its own row.
+      AND NOT (ra.outcome = N'success' AND ra.completed_utc IS NULL AND ra.change_id IS NOT NULL)
     ORDER BY ra.started_utc DESC;
 
     -- =========================================================================
     -- RESULT SET 4 — pending approvals / RFCs (APPROVAL-tier requests awaiting a
-    -- human decision), oldest-waiting first. Nothing writes adba.change_request yet, so
-    -- a pending adba.approval row IS the RFC surface today.
+    -- human decision), oldest-waiting first.
     -- =========================================================================
     IF @ResultSetFilter IS NULL OR @ResultSetFilter = 4
     SELECT
@@ -309,6 +311,7 @@ BEGIN
     --   * delivery: alerts are waiting and nothing is sending them, or sending fails
     --   * central: this server should report to a central server and has not for 30 minutes
     --   * quiet: a quiet period is open, so alerts are held back
+    --   * accepted: a finding someone accepted, so it is not in the score or the findings
     --   * restore: a database is too big for the test restores that are switched on
     -- =========================================================================
     IF @ResultSetFilter IS NULL OR @ResultSetFilter = 7
@@ -356,6 +359,11 @@ BEGIN
             UNION ALL
             SELECT N'restore', CONCAT(N'Test restores skip ', name, N': ', size_mb / 1024, N' GB is over the limit in adba.config restore_test_max_gb.')
             FROM adba.vw_restore_test_status WHERE is_too_big = 1
+            UNION ALL
+            SELECT N'accepted', CONCAT(N'Accepted until ', CONVERT(NVARCHAR (10), ar.expires_utc, 120), N' by ', ar.accepted_by, N': ',
+                                       ISNULL(ar.check_name, ar.canon_ref), N'. Reason: ', LEFT(ar.reason, 200))
+            FROM adba.vw_accepted_risk ar
+            JOIN dbo.sqlwatch_meta_check mc ON mc.sql_instance = @sql_instance AND mc.check_id = ar.check_id
         ) AS g
         ORDER BY g.gap DESC, g.detail;
     END;

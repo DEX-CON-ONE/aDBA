@@ -139,7 +139,7 @@ servers and what is wrong with them. In SQL, `SELECT * FROM adba.vw_fleet_status
 | The receiver itself is down | One Critical alert about the receiver. No server is blamed, and each gets its normal 15 minutes once the receiver is back |
 
 You get one alert per outage, with a reminder every four hours. Alerts go to the channels the
-central server is [set up for](../QUICKSTART.md#8-notifications-optional), so set up at least one there.
+central server is [set up for](../QUICKSTART.md#9-notifications-optional), so set up at least one there.
 A [quiet period](notification-fabric-impl.md#3b-quiet-periods) on the central server holds these
 alerts back too, so for work on one server use `-Mute` instead.
 

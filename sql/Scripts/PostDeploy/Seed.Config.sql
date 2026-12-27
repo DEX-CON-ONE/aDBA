@@ -26,6 +26,7 @@ USING (VALUES
         (N'remediation_reopen_after_minutes',N'60',           N'int',    N'How long a SAFE_AUTO dispatch counts as still-open for idempotency (adba.usp_process_remediations).', 0),
         (N'retry_job_names',                 N'',             N'string', N'Agent jobs that are safe to start again after a failure, separated by ; . aDBA''s own jobs always are. Name only jobs that can run twice without harm.', 0),
         (N'approved_action_max_wait_days',   N'8',            N'int',    N'Days an approved fix may wait for its maintenance window before it is closed unrun (adba.usp_remediation_worker).', 0),
+        (N'refused_change_pause_days',       N'7',            N'int',    N'Days before a change that a person denied or cancelled may be proposed again (adba.usp_process_remediations).', 0),
         -- Detect->notify alert bridge (canon §3). Window in which a same-cycle remediation_audit
         -- outcome modulates the alert tier, and the window an unchanged alert self-suppresses.
         (N'alert_modulation_window_minutes', N'15',           N'int',    N'How recent a remediation_audit outcome counts as "this cycle" for canon §3 alert modulation (adba.usp_process_alerts).', 0),
@@ -52,6 +53,7 @@ USING (VALUES
         -- An alert that could not be sent within this time is closed and reported in one summary.
         (N'notify_max_age_minutes',          N'240',          N'int',    N'Minutes an unsent alert stays current; older ones are closed and sent as one summary per channel.', 0),
         (N'outbound_retention_days',         N'90',           N'int',    N'Days sent and closed notifications are kept (adba.usp_housekeeping).', 0),
+        (N'change_retention_days',           N'730',          N'int',    N'Days finished changes are kept (adba.usp_housekeeping). 0 = never delete.', 0),
         (N'metric_sample_retention_days',    N'35',           N'int',    N'Days metric samples are kept; must cover the longest baseline window (28 days).', 0),
         -- run_backup limits (adba.usp_run_backup / adba.usp_backup_cleanup).
         (N'backup_retention_days',           N'7',            N'int',    N'Days aDBA keeps its OWN backups; the newest good full before that is kept too. 0 = never delete.', 0),

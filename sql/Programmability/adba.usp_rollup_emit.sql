@@ -34,7 +34,7 @@ BEGIN
         emergency_count INT, critical_count INT, warning_count INT, info_count INT, checks_evaluated INT);
     CREATE TABLE #finding (sql_instance VARCHAR (32), canon_ref VARCHAR (8), check_name NVARCHAR (256), domain CHAR (1),
         severity NVARCHAR (12), escalation_tier NVARCHAR (12), check_status VARCHAR (15), check_value REAL, baseline_threshold REAL,
-        detects NVARCHAR (512), last_evaluated_utc DATETIME2 (0), severity_rank INT);
+        detects NVARCHAR (512), last_evaluated_utc DATETIME2 (0), severity_rank INT, check_id BIGINT);
     CREATE TABLE #fix (sql_instance VARCHAR (32), audit_id BIGINT, action_code NVARCHAR (64), tier NVARCHAR (32), trigger_ref NVARCHAR (256),
         outcome NVARCHAR (32), actor NVARCHAR (256), started_utc DATETIME2 (3), completed_utc DATETIME2 (3), duration_ms BIGINT, error_text NVARCHAR (MAX));
     CREATE TABLE #approval (sql_instance VARCHAR (32), approval_id BIGINT, incident_id BIGINT, action_code NVARCHAR (64), incident_summary NVARCHAR (1000),

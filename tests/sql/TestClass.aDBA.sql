@@ -89,13 +89,13 @@ BEGIN
         (N'notify_token_ttl_minutes'),
         (N'notify_max_age_minutes'),
         (N'approved_action_max_wait_days'),
+        (N'outbound_retention_days'), (N'change_retention_days'),
         (N'retry_job_names'),
-        (N'outbound_retention_days'),
         (N'metric_sample_retention_days'),
         (N'job_rollup_interval_minutes'), (N'job_fleetwatch_interval_minutes'),
         (N'fleet_stale_after_minutes'), (N'fleet_checks_stale_minutes'), (N'fleet_alert_repeat_minutes'),
         (N'rollup_inbox_retention_days'), (N'fleet_score_retention_days'),
-        (N'change_request_always'),
+        (N'refused_change_pause_days'),
         (N'change_authority_default'),
         (N'change_approvals_required_default'),
         (N'change_validation_enforce'),
@@ -3634,7 +3634,7 @@ GO
 -- Companion to the sacred test: an APPROVAL-tier action on an unmanaged target still opens
 -- an incident/approval and blocks exactly as before (no change_request row anywhere).
 -------------------------------------------------------------------------------
-CREATE PROCEDURE [aDBATests].[test unmanaged target approval path unchanged and writes no change request]
+CREATE PROCEDURE [aDBATests].[test an unmanaged target needs approval and opens a change]
 AS
 BEGIN
     EXEC aDBATests.setup_engine_fakes;
@@ -3654,8 +3654,8 @@ BEGIN
 
     IF @outcome <> N'blocked' EXEC tSQLt.Fail 'unmanaged: APPROVAL-tier action must still block awaiting human (unchanged).';
     IF @approval_id IS NULL EXEC tSQLt.Fail 'unmanaged: an approval row must still be opened (unchanged).';
-    IF EXISTS (SELECT 1 FROM adba.change_request)
-        EXEC tSQLt.Fail 'CM-3a: no code path may write adba.change_request in v1.';
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE approval_id = @approval_id AND state = N'awaiting_approval')
+        EXEC tSQLt.Fail 'the change is on record while it waits for a decision.';
 END;
 GO
 
@@ -3700,27 +3700,14 @@ GO
 -- adba.catalog_audit — append-only ledger contract.
 -- ===========================================================================
 -------------------------------------------------------------------------------
-CREATE PROCEDURE [aDBATests].[test catalog audit is append only and unwritten in v1]
+CREATE PROCEDURE [aDBATests].[test catalog audit accepts every governed kind]
 AS
 BEGIN
-    -- CM-3a: zero writers in v1 — a fresh engine run (dispatch above) must not touch it.
-    EXEC tSQLt.FakeTable @TableName = N'adba.catalog_audit';
-
-    IF EXISTS (SELECT 1 FROM adba.catalog_audit)
-        EXEC tSQLt.Fail 'catalog_audit must be empty in v1 (CM-3a: no writer ships yet).';
-
-    -- The table itself has no UPDATE/DELETE trigger dependency (append-only is a
-    -- convention, same as remediation_audit) — assert a manual insert round-trips cleanly
-    -- and the object_kind CHECK accepts all three documented governed-object kinds.
-    INSERT INTO adba.catalog_audit (action_code, object_kind, column_name, old_value, new_value)
-    VALUES (N'update_statistics', N'action_catalog', N'tier', N'SAFE_AUTO', N'APPROVAL');
-    INSERT INTO adba.catalog_audit (action_code, object_kind, column_name, old_value, new_value)
-    VALUES (N'AppOne', N'application', N'change_posture', N'none', N'itil_normal');
-    INSERT INTO adba.catalog_audit (action_code, object_kind, column_name, old_value, new_value)
-    VALUES (N'SNOW', N'change_connector', N'enabled', N'0', N'1');
-
-    IF (SELECT COUNT(*) FROM adba.catalog_audit) <> 3
-        EXEC tSQLt.Fail 'catalog_audit must accept rows for all three documented object_kind scopes.';
+    INSERT INTO adba.catalog_audit (action_code, object_kind, column_name)
+    SELECT N'x', k, N'c' FROM (VALUES (N'action_catalog'), (N'application'), (N'change_connector'), (N'config'),
+        (N'maintenance_window'), (N'notification_route'), (N'baseline_metric'), (N'risk_acceptance')) v (k);
+    IF (SELECT COUNT(*) FROM adba.catalog_audit WHERE action_code = N'x' AND actor = SUSER_SNAME() AND login_name = ORIGINAL_LOGIN()) <> 8
+        EXEC tSQLt.Fail 'catalog_audit must accept every governed kind and name the login.';
 END;
 GO
 
@@ -3819,7 +3806,7 @@ BEGIN
         sql_instance VARCHAR(32), canon_ref VARCHAR(8), check_name NVARCHAR(256), domain CHAR(1),
         severity NVARCHAR(12), escalation_tier NVARCHAR(12), check_status VARCHAR(15),
         check_value REAL, baseline_threshold REAL, detects NVARCHAR(512),
-        last_evaluated_utc DATETIME2(0), severity_rank INT
+        last_evaluated_utc DATETIME2(0), severity_rank INT, check_id BIGINT
     );
     INSERT INTO #findings
     EXEC adba.usp_health_report @ResultSetFilter = 2;
@@ -3884,7 +3871,7 @@ BEGIN
         sql_instance VARCHAR(32), canon_ref VARCHAR(8), check_name NVARCHAR(256), domain CHAR(1),
         severity NVARCHAR(12), escalation_tier NVARCHAR(12), check_status VARCHAR(15),
         check_value REAL, baseline_threshold REAL, detects NVARCHAR(512),
-        last_evaluated_utc DATETIME2(0), severity_rank INT
+        last_evaluated_utc DATETIME2(0), severity_rank INT, check_id BIGINT
     );
     INSERT INTO #findings
     EXEC adba.usp_health_report @ResultSetFilter = 2;
@@ -3895,36 +3882,42 @@ END;
 GO
 
 -------------------------------------------------------------------------------
--- CM-3a AC2: zero code path writes adba.change_request / adba.change_validation /
--- adba.catalog_audit in v1. Runs the REAL engine (dispatch, both tiers) against the REAL
--- (non-faked) tables and asserts all three stay empty — the strongest form of "landed dark".
+-- Every fix the engine queues or asks about has one change request (ADR-013 §4).
 -------------------------------------------------------------------------------
-CREATE PROCEDURE [aDBATests].[test cm3a tables stay empty after a real engine run]
+CREATE PROCEDURE [aDBATests].[test every dispatched fix opens one change linked from its audit row]
 AS
 BEGIN
     EXEC aDBATests.setup_engine_fakes;
-    -- Deliberately NOT faking change_request/change_validation/catalog_audit: we want the
-    -- REAL tables (empty at publish) to prove nothing in the engine writes to them.
-
     INSERT INTO adba.action_catalog (action_code, display_name, tier, requires_window, guard_set,
         is_reversible, script_template, enabled)
-    VALUES (N'cm3a_safe', N'cm3a safe', N'SAFE_AUTO', 0, NULL, 0, N'SELECT 1;', 1),
-           (N'cm3a_appr', N'cm3a approval', N'APPROVAL', 0, NULL, 0, N'SELECT 1;', 1);
+    VALUES (N'cr_safe', N'safe', N'SAFE_AUTO', 0, NULL, 0, N'SELECT 1;', 1),
+           (N'cr_appr', N'approval', N'APPROVAL', 0, NULL, 0, N'SELECT 1;', 1),
+           (N'cr_window', N'window', N'SAFE_AUTO', 1, NULL, 0, N'SELECT 1;', 1);
 
-    DECLARE @outcome NVARCHAR(16), @audit_id BIGINT, @approval_id BIGINT;
-    EXEC adba.usp_remediation_dispatch @action_code = N'cm3a_safe', @sql_instance = 'INST',
-        @trigger_ref = N'chk:cm3a-1', @context = NULL, @at_local = '2026-06-29 12:00:00',
-        @outcome = @outcome OUTPUT, @audit_id = @audit_id OUTPUT, @approval_id = @approval_id OUTPUT;
-    EXEC adba.usp_remediation_dispatch @action_code = N'cm3a_appr', @sql_instance = 'INST',
-        @trigger_ref = N'chk:cm3a-2', @context = NULL, @at_local = '2026-06-29 12:00:00',
-        @outcome = @outcome OUTPUT, @audit_id = @audit_id OUTPUT, @approval_id = @approval_id OUTPUT;
+    DECLARE @outcome NVARCHAR(16), @safe BIGINT, @appr BIGINT, @none BIGINT, @approval_id BIGINT, @n INT, @ctx NVARCHAR(200) = N'{"database_name":"SalesDb","backup_type":"log"}';
+    EXEC adba.usp_remediation_dispatch @action_code = N'cr_safe', @sql_instance = 'INST',
+        @trigger_ref = N'chk:cr-1', @context = @ctx, @at_local = '2026-06-29 12:00:00',
+        @outcome = @outcome OUTPUT, @audit_id = @safe OUTPUT, @approval_id = @approval_id OUTPUT;
+    EXEC adba.usp_remediation_dispatch @action_code = N'cr_appr', @sql_instance = 'INST',
+        @trigger_ref = N'chk:cr-2', @context = @ctx, @at_local = '2026-06-29 12:00:00',
+        @outcome = @outcome OUTPUT, @audit_id = @appr OUTPUT, @approval_id = @approval_id OUTPUT;
+    -- No window is open, so this one is only deferred and has no change yet.
+    EXEC adba.usp_remediation_dispatch @action_code = N'cr_window', @sql_instance = 'INST',
+        @trigger_ref = N'chk:cr-3', @context = @ctx, @at_local = '2026-06-29 12:00:00',
+        @outcome = @outcome OUTPUT, @audit_id = @none OUTPUT, @approval_id = @none OUTPUT;
+    EXEC tSQLt.AssertEqualsString N'deferred', @outcome;
 
-    IF EXISTS (SELECT 1 FROM adba.change_request)
-        EXEC tSQLt.Fail 'CM-3a AC2: adba.change_request must have zero rows after a v1 engine run.';
-    IF EXISTS (SELECT 1 FROM adba.change_validation)
-        EXEC tSQLt.Fail 'CM-3a AC2: adba.change_validation must have zero rows after a v1 engine run.';
-    IF EXISTS (SELECT 1 FROM adba.catalog_audit)
-        EXEC tSQLt.Fail 'CM-3a AC2: adba.catalog_audit must have zero rows after a v1 engine run.';
+    SET @n = (SELECT COUNT(*) FROM adba.change_request);
+    EXEC tSQLt.AssertEquals 2, @n;
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request cr JOIN adba.remediation_audit a ON a.change_id = cr.change_id
+                   WHERE a.audit_id = @safe AND cr.state = N'scheduled' AND cr.approval_id IS NULL AND cr.target_ref = N'SalesDb' AND cr.requested_by = N'system')
+        EXEC tSQLt.Fail 'an automatic fix opens a scheduled change.';
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request cr JOIN adba.remediation_audit a ON a.change_id = cr.change_id
+                   WHERE a.audit_id = @appr AND cr.state = N'awaiting_approval' AND cr.approval_id = @approval_id AND cr.incident_id IS NOT NULL)
+        EXEC tSQLt.Fail 'a fix that needs a person opens a change that waits.';
+    IF (SELECT COUNT(*) FROM dbo.sqlwatch_meta_action_queue q JOIN adba.change_request cr
+        ON JSON_VALUE(q.action_exec, '$.change_id') = CONVERT(VARCHAR(20), cr.change_id) WHERE q.sql_instance = 'INST') <> 2
+        EXEC tSQLt.Fail 'the queued work carries the change number.';
 END;
 GO
 
@@ -4695,6 +4688,776 @@ BEGIN
     EXEC adba.usp_process_notifications;
     SET @n = (SELECT COUNT(*) FROM dbo.sqlwatch_meta_action_queue WHERE action_exec_type = N'ADBA_NOTIFY' AND exec_status IS NULL);
     EXEC tSQLt.AssertEquals 0, @n, N'and goes out when the quiet period ends';
+END;
+GO
+
+-- ==========================================================================
+-- Change requests, settings and accepted risks
+-- ==========================================================================
+CREATE PROCEDURE [aDBATests].[setup_change]
+    @tier NVARCHAR (16) = N'APPROVAL', @script NVARCHAR (400) = N'SET @after_snapshot = N''done'';', @requires_window BIT = 0,
+    @change_id BIGINT OUTPUT, @hash VARBINARY (32) = 0x01 OUTPUT
+AS
+BEGIN
+    EXEC aDBATests.setup_engine_fakes;
+    DELETE FROM dbo.sqlwatch_meta_action_queue;
+    INSERT INTO adba.action_catalog (action_code, display_name, tier, requires_window, guard_set, is_reversible, script_template, enabled)
+    VALUES (N'act', N'act', @tier, @requires_window, NULL, 0, @script, 1);
+    DECLARE @inst VARCHAR (32) = @@SERVERNAME, @outcome NVARCHAR (16), @audit_id BIGINT, @approval_id BIGINT;
+    EXEC adba.usp_remediation_dispatch @action_code = N'act', @sql_instance = @inst, @trigger_ref = N'chk:T:db', @context = NULL,
+        @at_local = '2026-06-29 12:00:00', @outcome = @outcome OUTPUT, @audit_id = @audit_id OUTPUT, @approval_id = @approval_id OUTPUT;
+    SELECT @change_id = MAX(change_id) FROM adba.change_request;
+    UPDATE adba.approval SET token_hash = @hash;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test an approved change runs and closes as implemented]
+AS
+BEGIN
+    DECLARE @id BIGINT, @hash VARBINARY (32) = 0x0A, @result NVARCHAR (24), @approval BIGINT, @state NVARCHAR (24);
+    EXEC aDBATests.setup_change @change_id = @id OUTPUT, @hash = @hash;
+    EXEC adba.usp_approval_decide @token_hash = @hash, @decision = N'approve', @approver = N'app:alex', @result = @result OUTPUT, @approval_id = @approval OUTPUT;
+    SET @state = (SELECT state FROM adba.change_request WHERE change_id = @id AND scheduled_for_utc IS NOT NULL);
+    EXEC tSQLt.AssertEqualsString N'scheduled', @state;
+
+    EXEC adba.usp_remediation_worker;
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request cr JOIN adba.remediation_audit a ON a.audit_id = cr.implementation_audit_id
+                   WHERE cr.change_id = @id AND cr.state = N'implemented' AND cr.closed_outcome = N'implemented' AND cr.closed_utc IS NOT NULL
+                     AND a.after_snapshot = N'done' AND a.approval_id = @approval AND a.change_id = @id)
+        EXEC tSQLt.Fail 'the change closes as implemented and points to what ran.';
+    IF (SELECT COUNT(*) FROM adba.remediation_audit WHERE change_id = @id) <> 3
+        EXEC tSQLt.Fail 'asked, approved and run are all on the record of the change.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a change that errors closes as failed with the reason]
+AS
+BEGIN
+    DECLARE @id BIGINT;
+    EXEC aDBATests.setup_change @tier = N'SAFE_AUTO', @script = N'THROW 50055, ''disk is full'', 1;', @change_id = @id OUTPUT;
+    EXEC adba.usp_remediation_worker;
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE change_id = @id AND state = N'failed' AND closed_outcome = N'failed' AND closed_note LIKE N'%disk is full%')
+        EXEC tSQLt.Fail 'a failed fix is visible on its change.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a denied change closes with who and why]
+AS
+BEGIN
+    DECLARE @id BIGINT, @hash VARBINARY (32) = 0x0B, @result NVARCHAR (24), @approval BIGINT;
+    EXEC aDBATests.setup_change @change_id = @id OUTPUT, @hash = @hash;
+    EXEC adba.usp_approval_decide @token_hash = @hash, @decision = N'deny', @approver = N'app:alex', @note = N'not this week', @result = @result OUTPUT, @approval_id = @approval OUTPUT;
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE change_id = @id AND state = N'rejected' AND closed_by = N'app:alex' AND closed_note = N'not this week')
+        EXEC tSQLt.Fail 'a denial records the person and the reason.';
+    IF EXISTS (SELECT 1 FROM dbo.sqlwatch_meta_action_queue WHERE action_exec_type = 'ADBA_REMEDIATE')
+        EXEC tSQLt.Fail 'a denied change is never queued.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a change ends when its approval expires, whoever expires it]
+AS
+BEGIN
+    DECLARE @id BIGINT;
+    EXEC aDBATests.setup_change @change_id = @id OUTPUT;
+    UPDATE adba.approval SET status = N'expired';
+    EXEC adba.usp_remediation_worker;
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE change_id = @id AND state = N'cancelled' AND closed_by = N'system')
+        EXEC tSQLt.Fail 'an expired request does not stay open.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a scheduled change can be cancelled and then never runs]
+AS
+BEGIN
+    DECLARE @id BIGINT, @result NVARCHAR (16);
+    EXEC aDBATests.setup_change @tier = N'SAFE_AUTO', @change_id = @id OUTPUT;
+    EXEC adba.usp_change_cancel @change_id = @id, @reason = N'wrong night', @actor = N'app:alex', @result = @result OUTPUT;
+    EXEC tSQLt.AssertEqualsString N'cancelled', @result;
+    EXEC adba.usp_remediation_worker;
+    IF EXISTS (SELECT 1 FROM adba.remediation_audit WHERE after_snapshot = N'done')
+        EXEC tSQLt.Fail 'a cancelled change must not run.';
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE change_id = @id AND state = N'cancelled' AND closed_by = N'app:alex' AND closed_note = N'wrong night')
+        EXEC tSQLt.Fail 'the cancellation is on record.';
+    -- Once it has been claimed it is too late.
+    EXEC adba.usp_change_cancel @change_id = @id, @actor = N'app:alex', @result = @result OUTPUT;
+    EXEC tSQLt.AssertEqualsString N'too_late', @result;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test cancelling a claimed change is too late]
+AS
+BEGIN
+    DECLARE @id BIGINT, @result NVARCHAR (16), @state NVARCHAR (24);
+    EXEC aDBATests.setup_change @tier = N'SAFE_AUTO', @change_id = @id OUTPUT;
+    UPDATE dbo.sqlwatch_meta_action_queue SET exec_status = 'PROCESSING' WHERE action_exec_type = 'ADBA_REMEDIATE';
+    EXEC adba.usp_change_cancel @change_id = @id, @actor = N'app:alex', @result = @result OUTPUT;
+    EXEC tSQLt.AssertEqualsString N'too_late', @result;
+    SET @state = (SELECT state FROM adba.change_request WHERE change_id = @id);
+    EXEC tSQLt.AssertEqualsString N'scheduled', @state;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a person can raise a change and it always needs approval]
+AS
+BEGIN
+    DECLARE @db SYSNAME = DB_NAME(), @id BIGINT, @n INT;
+    UPDATE adba.action_catalog SET tier = N'SAFE_AUTO', enabled = 1 WHERE action_code = N'run_backup';
+    EXEC adba.usp_change_raise @action_code = N'run_backup', @reason = N'before the upgrade', @requested_by = N'app:sam',
+        @database_name = @db, @backup_type = N'full', @file_name = N'ignored', @change_id = @id OUTPUT;
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE change_id = @id AND state = N'awaiting_approval' AND tier = N'APPROVAL'
+                   AND requested_by = N'app:sam' AND request_reason = N'before the upgrade' AND approval_id IS NOT NULL
+                   AND JSON_VALUE(params, N'$.database_name') = @db AND JSON_VALUE(params, N'$.file_name') IS NULL)
+        EXEC tSQLt.Fail 'a raised change waits for a decision, with who, why and the exact target.';
+    SET @n = (SELECT COUNT(*) FROM dbo.sqlwatch_meta_action_queue WHERE action_exec_type = 'ADBA_REMEDIATE' AND JSON_VALUE(action_exec, '$.change_id') = CONVERT(VARCHAR (20), @id));
+    EXEC tSQLt.AssertEquals 0, @n;
+
+    EXEC tSQLt.ExpectException @ExpectedMessage = N'The same change is already open.', @ExpectedErrorNumber = 50100;
+    EXEC adba.usp_change_raise @action_code = N'run_backup', @reason = N'before the upgrade', @database_name = @db, @backup_type = N'full';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test only listed changes with a full target can be raised]
+AS
+BEGIN
+    DECLARE @db SYSNAME = DB_NAME(), @bad INT = 0, @i INT = 1;
+    WHILE @i <= 7
+    BEGIN
+        BEGIN TRY
+            IF @i = 1 EXEC adba.usp_change_raise @action_code = N'kill_blocker', @reason = N'because', @database_name = @db;
+            IF @i = 2 EXEC adba.usp_change_raise @action_code = N'repair_corruption', @reason = N'because', @database_name = @db;
+            IF @i = 3 EXEC adba.usp_change_raise @action_code = N'run_checkdb', @reason = N'because', @database_name = N'master';
+            IF @i = 4 EXEC adba.usp_change_raise @action_code = N'run_checkdb', @reason = N' ', @database_name = @db;
+            IF @i = 5 EXEC adba.usp_change_raise @action_code = N'index_rebuild', @reason = N'because', @database_name = @db, @schema_name = N'dbo', @object_name = N't';
+            IF @i = 6 EXEC adba.usp_change_raise @action_code = N'grow_file', @reason = N'because', @database_name = @db, @file_name = N'f', @new_size_mb = 0;
+            IF @i = 7 EXEC adba.usp_change_raise @action_code = N'run_backup', @reason = N'because', @database_name = @db, @backup_type = N'diff';
+        END TRY
+        BEGIN CATCH
+            IF ERROR_NUMBER() = 50100 SET @bad += 1;
+        END CATCH;
+        SET @i += 1;
+    END;
+    EXEC tSQLt.AssertEquals 7, @bad;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test the mode moves only the allowlist up]
+AS
+BEGIN
+    INSERT INTO adba.action_catalog (action_code, display_name, tier, script_template, enabled)
+    VALUES (N'own_auto', N'x', N'SAFE_AUTO', N'SELECT 1;', 1), (N'own_ask', N'x', N'APPROVAL', N'SELECT 1;', 1);
+    DECLARE @n INT;
+
+    EXEC adba.usp_set_remediation_mode @mode = N'approval', @actor = N'app:sam';
+    SET @n = (SELECT COUNT(*) FROM adba.action_catalog WHERE tier = N'SAFE_AUTO');
+    EXEC tSQLt.AssertEquals 0, @n, N'every fix asks in approval mode';
+
+    EXEC adba.usp_set_remediation_mode @mode = N'detect_only', @actor = N'app:sam';
+    SET @n = (SELECT COUNT(*) FROM adba.action_catalog WHERE auto_allowed = 1 AND enabled = 1);
+    EXEC tSQLt.AssertEquals 0, @n, N'detect_only also switches off what approval mode had set to ask';
+
+    EXEC adba.usp_set_remediation_mode @mode = N'auto_within_windows', @actor = N'app:sam';
+    SET @n = (SELECT COUNT(*) FROM adba.action_catalog WHERE tier = N'SAFE_AUTO' AND enabled = 1 AND auto_allowed = 1);
+    EXEC tSQLt.AssertEquals 7, @n;
+    SET @n = (SELECT COUNT(*) FROM adba.action_catalog WHERE tier = N'SAFE_AUTO' AND auto_allowed = 0);
+    EXEC tSQLt.AssertEquals 0, @n, N'nothing outside the allowlist becomes automatic';
+    IF NOT EXISTS (SELECT 1 FROM adba.catalog_audit WHERE object_kind = N'config' AND action_code = N'remediation_mode' AND actor = N'app:sam'
+                   AND old_value = N'detect_only' AND new_value = N'auto_within_windows')
+        EXEC tSQLt.Fail 'the change of mode is recorded with the person.';
+    IF SESSION_CONTEXT(N'adba_actor') IS NOT NULL EXEC tSQLt.Fail 'the name does not stay on the connection.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test an action outside the allowlist cannot be made automatic]
+AS
+BEGIN
+    EXEC tSQLt.ExpectException @ExpectedErrorNumber = 50100;
+    EXEC adba.usp_set_action @action_code = N'repair_corruption', @setting = N'automatic';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test settings keep to their list and limits and leave a trail]
+AS
+BEGIN
+    DECLARE @bad INT = 0, @i INT = 1, @n INT;
+    WHILE @i <= 7
+    BEGIN
+        BEGIN TRY
+            IF @i = 1 EXEC adba.usp_set_config N'backup_destination', N'\\elsewhere\share';
+            IF @i = 2 EXEC adba.usp_set_config N'approval_endpoint_base_url', N'http://elsewhere/';
+            IF @i = 3 EXEC adba.usp_set_config N'backup_retention_days', N'-1';
+            IF @i = 4 EXEC adba.usp_set_config N'backup_retention_days', N'';
+            IF @i = 5 EXEC adba.usp_set_config N'backup_retention_days', N'366';
+            IF @i = 6 EXEC adba.usp_set_config N'backup_retention_days', N'99999999999';
+            IF @i = 7 EXEC adba.usp_set_config N'restore_test_enabled', N'maybe';
+        END TRY
+        BEGIN CATCH
+            IF ERROR_NUMBER() = 50100 SET @bad += 1;
+        END CATCH;
+        SET @i += 1;
+    END;
+    EXEC tSQLt.AssertEquals 7, @bad;
+
+    DECLARE @before INT = (SELECT COUNT(*) FROM adba.catalog_audit);
+    EXEC adba.usp_set_config N'backup_retention_days', N'014', N'app:sam';
+    EXEC adba.usp_set_config N'backup_retention_days', N'14', N'app:sam';   -- no change, no row
+    SET @n = (SELECT COUNT(*) FROM adba.catalog_audit) - @before;
+    EXEC tSQLt.AssertEquals 1, @n;
+    IF NOT EXISTS (SELECT 1 FROM adba.catalog_audit WHERE action_code = N'backup_retention_days' AND old_value = N'7' AND new_value = N'14' AND actor = N'app:sam')
+        EXEC tSQLt.Fail 'the trail shows old value, new value and person.';
+    IF EXISTS (SELECT 1 FROM adba.vw_setting s LEFT JOIN adba.config c ON c.config_key = s.setting_key WHERE c.config_key IS NULL)
+        EXEC tSQLt.Fail 'every setting offered is one the engine reads.';
+    IF EXISTS (SELECT 1 FROM adba.vw_setting WHERE value_type = N'int' AND setting_key <> N'backup_retention_days'
+               AND TRY_CONVERT(INT, config_value) NOT BETWEEN min_value AND max_value)
+        EXEC tSQLt.Fail 'every shipped default is inside its own limits.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test the setting trail covers direct edits, hides secret references and skips heartbeats]
+AS
+BEGIN
+    DECLARE @before BIGINT = ISNULL((SELECT MAX(catalog_audit_id) FROM adba.catalog_audit), 0);
+    INSERT INTO adba.config (config_key, config_value, is_secret_ref) VALUES (N't_secret', N'vault/one', 1), (N't_seen_utc', N'1', 0);
+    UPDATE adba.config SET config_value = N'vault/two' WHERE config_key = N't_secret';
+    UPDATE adba.config SET config_value = N'2' WHERE config_key = N't_seen_utc';
+    UPDATE adba.config SET description = N'x' WHERE config_key = N'node_role';
+    DELETE FROM adba.config WHERE config_key = N't_secret';
+    IF EXISTS (SELECT 1 FROM adba.catalog_audit WHERE catalog_audit_id > @before AND (action_code <> N't_secret' OR CONCAT(old_value, new_value) LIKE N'%vault%'))
+        EXEC tSQLt.Fail 'only real setting changes are recorded, without the reference itself.';
+    DECLARE @n INT = (SELECT COUNT(*) FROM adba.catalog_audit WHERE catalog_audit_id > @before AND actor = ORIGINAL_LOGIN());
+    EXEC tSQLt.AssertEquals 3, @n;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test windows and alert routes are checked before they are saved]
+AS
+BEGIN
+    DECLARE @id INT, @bad INT = 0, @i INT = 1, @n INT;
+    EXEC adba.usp_window_save @window_id = @id OUTPUT, @name = N'Month end freeze', @window_type = N'blackout', @days_of_week = 127,
+        @start_time = '00:00', @end_time = '23:59', @actor = N'app:sam';
+    IF NOT EXISTS (SELECT 1 FROM adba.catalog_audit WHERE object_kind = N'maintenance_window' AND action_code = N'Month end freeze' AND actor = N'app:sam')
+        EXEC tSQLt.Fail 'a new window is recorded.';
+    WHILE @i <= 5
+    BEGIN
+        BEGIN TRY
+            IF @i = 1 EXEC adba.usp_window_save @name = N'Month end freeze', @window_type = N'quiet', @days_of_week = 1, @start_time = '01:00', @end_time = '02:00';
+            IF @i = 2 EXEC adba.usp_window_save @name = N'b', @window_type = N'quiet', @days_of_week = 0, @start_time = '01:00', @end_time = '02:00';
+            IF @i = 3 EXEC adba.usp_window_save @name = N'c', @window_type = N'quiet', @days_of_week = 1, @start_time = '01:00', @end_time = '01:00';
+            IF @i = 4 EXEC adba.usp_window_save @window_id = -5, @window_type = N'quiet', @days_of_week = 1, @start_time = '01:00', @end_time = '02:00';
+            IF @i = 5 EXEC adba.usp_set_route N'Info', N'PAGER', 1;
+        END TRY
+        BEGIN CATCH
+            IF ERROR_NUMBER() = 50100 SET @bad += 1;
+        END CATCH;
+        SET @i += 1;
+    END;
+    EXEC tSQLt.AssertEquals 5, @bad;
+
+    EXEC adba.usp_set_route N'Emergency', N'EMAIL', 0;
+    EXEC adba.usp_set_route N'Emergency', N'TEAMS', 0;
+    EXEC adba.usp_set_route N'Emergency', N'SLACK', 0;
+    EXEC adba.usp_set_route N'Emergency', N'DISCORD', 0;
+    EXEC tSQLt.ExpectException @ExpectedErrorNumber = 50100;
+    EXEC adba.usp_set_route N'Emergency', N'PAGER', 0;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test an accepted risk leaves alerts and score but is still listed]
+AS
+BEGIN
+    EXEC aDBATests.setup_alert_fakes @check_id = -124, @severity = N'Warning',
+        @canon_ref = N'K3', @status = 'WARNING', @status_change = 1, @action_code = NULL;
+    DECLARE @id BIGINT, @n INT;
+    EXEC adba.usp_risk_accept @check_id = -124, @reason = N'the old application needs it', @days = 30, @actor = N'app:sam';
+
+    EXEC adba.usp_process_alerts;
+    SET @n = (SELECT COUNT(*) FROM dbo.sqlwatch_meta_action_queue WHERE action_exec_type = N'ADBA_NOTIFY' AND action_exec LIKE N'%K3%');
+    EXEC tSQLt.AssertEquals 0, @n, N'no alert while accepted';
+    CREATE TABLE #gap (sql_instance VARCHAR (32), gap NVARCHAR (32), detail NVARCHAR (400));
+    INSERT INTO #gap EXEC adba.usp_health_report @ResultSetFilter = 7;
+    IF NOT EXISTS (SELECT 1 FROM #gap WHERE gap = N'accepted' AND detail LIKE N'%app:sam%the old application needs it%')
+        EXEC tSQLt.Fail 'the report still lists it, with who and why.';
+    CREATE TABLE #findings
+    (
+        sql_instance VARCHAR(32), canon_ref VARCHAR(8), check_name NVARCHAR(256), domain CHAR(1),
+        severity NVARCHAR(12), escalation_tier NVARCHAR(12), check_status VARCHAR(15),
+        check_value REAL, baseline_threshold REAL, detects NVARCHAR(512),
+        last_evaluated_utc DATETIME2(0), severity_rank INT, check_id BIGINT
+    );
+    INSERT INTO #findings EXEC adba.usp_health_report @ResultSetFilter = 2;
+    IF EXISTS (SELECT 1 FROM #findings WHERE canon_ref = 'K3') EXEC tSQLt.Fail 'it is not an open finding.';
+
+    SELECT TOP (1) @id = acceptance_id FROM adba.vw_accepted_risk WHERE check_id = -124;
+    EXEC adba.usp_risk_revoke @acceptance_id = @id, @actor = N'app:sam';
+    IF EXISTS (SELECT 1 FROM adba.vw_accepted_risk) EXEC tSQLt.Fail 'a revoked acceptance is no longer in force.';
+    INSERT INTO #findings EXEC adba.usp_health_report @ResultSetFilter = 2;
+    IF NOT EXISTS (SELECT 1 FROM #findings WHERE canon_ref = 'K3') EXEC tSQLt.Fail 'it is an open finding again.';
+    EXEC adba.usp_process_alerts;
+    SET @n = (SELECT COUNT(*) FROM dbo.sqlwatch_meta_action_queue WHERE action_exec_type = N'ADBA_NOTIFY' AND action_exec LIKE N'%K3%');
+    EXEC tSQLt.AssertEquals 1, @n, N'the alert returns when it ends';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test corruption can never be accepted as a risk]
+AS
+BEGIN
+    DECLARE @check BIGINT = (SELECT TOP (1) cm.check_id FROM adba.check_meta cm JOIN dbo.sqlwatch_config_check c ON c.check_id = cm.check_id WHERE cm.severity = N'Emergency');
+    IF @check IS NULL EXEC tSQLt.Fail 'an Emergency check must exist.';
+    EXEC tSQLt.ExpectException @ExpectedErrorNumber = 50100;
+    EXEC adba.usp_risk_accept @check_id = @check, @reason = N'it is fine', @days = 5;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a fix a person denied is not proposed again during the pause]
+AS
+BEGIN
+    DECLARE @inst VARCHAR(32) = CONVERT(VARCHAR(32), SERVERPROPERTY('ServerName')), @n INT;
+    DECLARE @j1 BIGINT = (SELECT check_id FROM adba.check_meta WHERE canon_ref = 'J1');
+    DELETE FROM dbo.sqlwatch_meta_action_queue;
+    IF NOT EXISTS (SELECT 1 FROM dbo.sqlwatch_meta_check WHERE sql_instance = @inst AND check_id = @j1)
+        INSERT INTO dbo.sqlwatch_meta_check (sql_instance, check_id, last_check_status, last_check_value) VALUES (@inst, @j1, 'CRITICAL', 1.0);
+    ELSE
+        UPDATE dbo.sqlwatch_meta_check SET last_check_status = 'CRITICAL', last_check_value = 1.0 WHERE sql_instance = @inst AND check_id = @j1;
+
+    EXEC adba.usp_process_remediations @at_local = '2026-06-29 03:00:00';
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE action_code = N'update_statistics') EXEC tSQLt.Fail 'the breach opens a change.';
+    -- Someone says no: nothing is queued or audited as running any more.
+    DELETE FROM dbo.sqlwatch_meta_action_queue;
+    UPDATE adba.remediation_audit SET outcome = N'blocked';
+    UPDATE adba.change_request SET state = N'cancelled', closed_outcome = N'cancelled', closed_by = N'app:sam', closed_utc = SYSUTCDATETIME();
+
+    EXEC adba.usp_process_remediations @at_local = '2026-06-29 03:05:00';
+    SET @n = (SELECT COUNT(*) FROM adba.change_request WHERE action_code = N'update_statistics');
+    EXEC tSQLt.AssertEquals 1, @n, N'not proposed again';
+
+    UPDATE adba.change_request SET closed_utc = DATEADD(DAY, -8, SYSUTCDATETIME());
+    EXEC adba.usp_process_remediations @at_local = '2026-06-29 03:10:00';
+    SET @n = (SELECT COUNT(*) FROM adba.change_request WHERE action_code = N'update_statistics');
+    EXEC tSQLt.AssertEquals 2, @n, N'proposed again after the pause';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test checks can be switched off for good except the Emergency ones]
+AS
+BEGIN
+    EXEC adba.usp_set_check @canon_ref = 'J1', @enabled = 0, @actor = N'app:sam';   -- runs per database
+    EXEC adba.usp_set_check @canon_ref = 'K3', @enabled = 0, @actor = N'app:sam';
+    IF EXISTS (SELECT 1 FROM adba.vw_check_catalog WHERE canon_ref IN ('J1', 'K3') AND check_enabled = 1) EXEC tSQLt.Fail 'both are off.';
+    EXEC adba.usp_metadata_refresh;   -- creates the per-database checks again
+    IF EXISTS (SELECT 1 FROM dbo.sqlwatch_config_check c JOIN adba.check_meta m ON m.check_template_id = c.check_template_id WHERE m.canon_ref = 'J1' AND c.check_enabled = 1)
+        EXEC tSQLt.Fail 'a refresh does not switch it back on.';
+    IF (SELECT COUNT(*) FROM adba.catalog_audit WHERE object_kind = N'check' AND actor = N'app:sam' AND new_value = N'0') <> 2 EXEC tSQLt.Fail 'both are recorded.';
+    EXEC tSQLt.ExpectException @ExpectedErrorNumber = 50100;
+    EXEC adba.usp_set_check @canon_ref = 'C2', @enabled = 0;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test allowed programs reach the guard]
+AS
+BEGIN
+    DECLARE @list NVARCHAR (200) = CONCAT(N' Payroll "2" ', NCHAR(13), NCHAR(10), NCHAR(10), N'Reports'), @ok BIT, @results NVARCHAR (MAX);
+    EXEC adba.usp_set_allowed_programs @programs = @list, @actor = N'app:sam';
+    IF (SELECT COUNT(*) FROM adba.guard_definition g CROSS APPLY OPENJSON(g.config_json, N'$.allowed_apps') WHERE g.guard_name = N'app_allowlist' AND [value] IN (N'Payroll "2"', N'Reports')) <> 2
+        EXEC tSQLt.Fail 'names are trimmed and kept exactly.';
+    IF NOT EXISTS (SELECT 1 FROM adba.catalog_audit WHERE object_kind = N'guard_definition' AND actor = N'app:sam') EXEC tSQLt.Fail 'the change is recorded.';
+    EXEC adba.usp_set_allowed_programs @programs = N'';
+    IF NOT EXISTS (SELECT 1 FROM adba.guard_definition WHERE guard_name = N'app_allowlist' AND JSON_QUERY(config_json, N'$.allowed_apps') = N'[]')
+        EXEC tSQLt.Fail 'the list can be emptied.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a request is as urgent as its check and carries what was seen]
+AS
+BEGIN
+    DECLARE @outcome NVARCHAR (16), @audit BIGINT, @approval BIGINT, @severity NVARCHAR (16);
+    EXEC adba.usp_remediation_dispatch @action_code = N'grow_file', @sql_instance = 'INST', @trigger_ref = N'chk:D1:SalesDb',
+        @context = N'{"database_name":"SalesDb","file_name":"f","new_size_mb":10,"disk_free_mb":77}', @at_local = '2026-06-29 12:00:00',
+        @outcome = @outcome OUTPUT, @audit_id = @audit OUTPUT, @approval_id = @approval OUTPUT;
+    SELECT @severity = i.severity FROM adba.approval a JOIN adba.incident i ON i.incident_id = a.incident_id WHERE a.approval_id = @approval;
+    EXEC tSQLt.AssertEqualsString N'Critical', @severity;
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE approval_id = @approval AND JSON_VALUE(context, N'$.disk_free_mb') = N'77' AND JSON_VALUE(params, N'$.disk_free_mb') IS NULL)
+        EXEC tSQLt.Fail 'the facts are kept for the person deciding and are not part of what runs.';
+END;
+GO
+
+-- Two databases, neither ever checked for corruption, with check C1 in breach.
+CREATE PROCEDURE [aDBATests].[setup_two_overdue]
+AS
+BEGIN
+    DECLARE @inst VARCHAR(32) = CONVERT(VARCHAR(32), SERVERPROPERTY('ServerName'));
+    DELETE FROM dbo.sqlwatch_meta_action_queue;
+    EXEC tSQLt.FakeTable N'adba.vw_user_database';
+    -- In its own batch, because this one was compiled against the view.
+    EXEC (N'INSERT INTO adba.vw_user_database (name, database_id, state_desc, is_secondary, takes_backups, recovery_model_desc)
+            VALUES (N''first_db'', 9001, N''ONLINE'', 0, 1, N''FULL''), (N''second_db'', 9002, N''ONLINE'', 0, 1, N''FULL'');');
+    UPDATE adba.config SET config_value = N'auto_within_windows' WHERE config_key = N'remediation_mode';
+    UPDATE adba.action_catalog SET enabled = 1, tier = N'APPROVAL' WHERE action_code IN (N'run_backup', N'run_checkdb');
+    UPDATE dbo.sqlwatch_meta_check SET last_check_status = 'OK' WHERE sql_instance = @inst;
+    MERGE dbo.sqlwatch_meta_check AS t
+    USING (SELECT check_id FROM adba.check_meta WHERE canon_ref IN ('B1', 'C1')) s ON t.sql_instance = @inst AND t.check_id = s.check_id
+    WHEN MATCHED THEN UPDATE SET last_check_status = 'CRITICAL', last_check_value = 9999
+    WHEN NOT MATCHED THEN INSERT (sql_instance, check_id, last_check_status, last_check_value) VALUES (@inst, s.check_id, 'CRITICAL', 9999);
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a refused or waiting change never holds up the other databases]
+AS
+BEGIN
+    DECLARE @n INT;
+    EXEC aDBATests.setup_two_overdue;
+    EXEC adba.usp_process_remediations @at_local = '2026-06-29 03:00:00';
+    SET @n = (SELECT COUNT(*) FROM adba.change_request WHERE target_ref = N'first_db');
+    EXEC tSQLt.AssertEquals 2, @n, N'the first database: a backup and a check';
+
+    -- Nobody has answered yet: the other database is still looked after.
+    EXEC adba.usp_process_remediations @at_local = '2026-06-29 03:05:00';
+    SET @n = (SELECT COUNT(*) FROM adba.change_request WHERE target_ref = N'second_db');
+    EXEC tSQLt.AssertEquals 2, @n, N'while the first waits for an answer';
+
+    DELETE FROM adba.change_request WHERE target_ref = N'second_db';
+    DELETE FROM dbo.sqlwatch_meta_action_queue;
+    UPDATE adba.incident SET status = N'closed';
+    UPDATE adba.change_request SET state = N'rejected', closed_outcome = N'rejected', closed_by = N'app:sam', closed_utc = SYSUTCDATETIME();
+    EXEC adba.usp_process_remediations @at_local = '2026-06-29 03:10:00';
+    SET @n = (SELECT COUNT(*) FROM adba.change_request WHERE target_ref = N'second_db');
+    EXEC tSQLt.AssertEquals 2, @n, N'after someone said no to the first';
+    SET @n = (SELECT COUNT(*) FROM adba.change_request WHERE target_ref = N'first_db');
+    EXEC tSQLt.AssertEquals 2, @n, N'and the first is left alone';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a denied plan does not stop another plan from being proposed]
+AS
+BEGIN
+    DECLARE @inst VARCHAR(32) = CONVERT(VARCHAR(32), SERVERPROPERTY('ServerName')), @n INT;
+    EXEC aDBATests.setup_two_overdue;
+    UPDATE dbo.sqlwatch_meta_check SET last_check_status = 'OK' WHERE sql_instance = @inst;
+    MERGE dbo.sqlwatch_meta_check AS t
+    USING (SELECT check_id FROM adba.check_meta WHERE canon_ref = 'E2') s ON t.sql_instance = @inst AND t.check_id = s.check_id
+    WHEN MATCHED THEN UPDATE SET last_check_status = 'CRITICAL', last_check_value = 9999
+    WHEN NOT MATCHED THEN INSERT (sql_instance, check_id, last_check_status, last_check_value) VALUES (@inst, s.check_id, 'CRITICAL', 9999);
+    UPDATE adba.action_catalog SET enabled = 1, tier = N'APPROVAL' WHERE action_code = N'clear_single_plan';
+    INSERT INTO adba.change_request (sql_instance, action_code, tier, change_class, resolved_impact, state, trigger_ref, params, closed_outcome, closed_by, closed_utc)
+    VALUES (@inst, N'clear_single_plan', N'APPROVAL', N'normal', N'NON_IMPACTING', N'rejected', N'chk:E2', N'{"plan_handle":"0x0600FF"}', N'rejected', N'app:sam', SYSUTCDATETIME());
+    EXEC adba.usp_process_remediations @at_local = '2026-06-29 03:00:00';
+    SET @n = (SELECT COUNT(*) FROM adba.change_request WHERE action_code = N'clear_single_plan' AND closed_utc IS NULL);
+    EXEC tSQLt.AssertEquals 1, @n;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a late approval still runs on the target it was shown with]
+AS
+BEGIN
+    DECLARE @hash VARBINARY (32) = 0x0C, @result NVARCHAR (24), @approval BIGINT, @db NVARCHAR (128), @outcome NVARCHAR (16), @audit BIGINT;
+    EXEC adba.usp_remediation_dispatch @action_code = N'grow_file', @sql_instance = @@SERVERNAME, @trigger_ref = N'chk:D1:SalesDb',
+        @context = N'{"database_name":"SalesDb","file_name":"f","new_size_mb":10}', @at_local = '2026-06-29 12:00:00',
+        @outcome = @outcome OUTPUT, @audit_id = @audit OUTPUT, @approval_id = @approval OUTPUT;
+    UPDATE adba.approval SET token_hash = @hash WHERE approval_id = @approval;
+    DELETE FROM dbo.sqlwatch_meta_action_queue;   -- as retention does after a week
+    EXEC adba.usp_approval_decide @token_hash = @hash, @decision = N'approve', @approver = N'app:sam', @result = @result OUTPUT, @approval_id = @approval OUTPUT;
+    SET @db = (SELECT JSON_VALUE(action_exec, '$.params.database_name') FROM dbo.sqlwatch_meta_action_queue WHERE action_exec_type = 'ADBA_REMEDIATE');
+    EXEC tSQLt.AssertEqualsString N'SalesDb', @db;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a change cut short by a restart is closed as failed]
+AS
+BEGIN
+    DECLARE @id BIGINT;
+    EXEC aDBATests.setup_change @tier = N'SAFE_AUTO', @change_id = @id OUTPUT;
+    UPDATE dbo.sqlwatch_meta_action_queue SET exec_status = 'PROCESSING';
+    UPDATE adba.change_request SET state = N'implementing';
+    EXEC adba.usp_remediation_worker;
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE change_id = @id AND state = N'failed' AND closed_by = N'system' AND closed_note LIKE N'Cut short%')
+        EXEC tSQLt.Fail 'it must not look as if it is still running.';
+    IF NOT EXISTS (SELECT 1 FROM adba.remediation_audit WHERE change_id = @id AND outcome = N'failed' AND error_text LIKE N'cut short%')
+        EXEC tSQLt.Fail 'the record says what happened.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a change that lost its place in the queue is closed]
+AS
+BEGIN
+    DECLARE @id BIGINT, @state NVARCHAR (24);
+    EXEC aDBATests.setup_change @tier = N'SAFE_AUTO', @requires_window = 0, @change_id = @id OUTPUT;
+    DELETE FROM dbo.sqlwatch_meta_action_queue;
+    EXEC adba.usp_remediation_worker;
+    SET @state = (SELECT state FROM adba.change_request WHERE change_id = @id);
+    EXEC tSQLt.AssertEqualsString N'scheduled', @state, N'one opened this minute is left alone';
+    UPDATE adba.change_request SET modified_utc = DATEADD(HOUR, -1, SYSUTCDATETIME());
+    EXEC adba.usp_remediation_worker;
+    SET @state = (SELECT state FROM adba.change_request WHERE change_id = @id);
+    EXEC tSQLt.AssertEqualsString N'failed', @state;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test an expired request frees its target to be proposed again]
+AS
+BEGIN
+    DECLARE @id BIGINT, @hash VARBINARY (32) = 0x0D, @result NVARCHAR (24), @approval BIGINT;
+    EXEC aDBATests.setup_change @change_id = @id OUTPUT, @hash = @hash;
+    UPDATE adba.approval SET expires_utc = DATEADD(HOUR, -1, SYSUTCDATETIME());
+    EXEC adba.usp_approval_decide @token_hash = @hash, @decision = N'approve', @approver = N'app:sam', @result = @result OUTPUT, @approval_id = @approval OUTPUT;
+    EXEC tSQLt.AssertEqualsString N'expired', @result;
+    IF EXISTS (SELECT 1 FROM adba.incident WHERE status = N'open') EXEC tSQLt.Fail 'an open incident stops the same fix for good.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test an accepted warning counts again when it turns critical]
+AS
+BEGIN
+    EXEC aDBATests.setup_alert_fakes @check_id = -124, @severity = N'Warning',
+        @canon_ref = N'K3', @status = 'WARNING', @status_change = 1, @action_code = NULL;
+    DECLARE @inst VARCHAR (32) = CONVERT(VARCHAR (32), SERVERPROPERTY('ServerName')), @n INT;
+    UPDATE dbo.sqlwatch_meta_check SET sql_instance = @inst;
+    EXEC adba.usp_risk_accept @check_id = -124, @reason = N'the old application needs it', @days = 30, @actor = N'app:sam';
+    SET @n = (SELECT COUNT(*) FROM adba.vw_accepted_risk);
+    EXEC tSQLt.AssertEquals 1, @n;
+    UPDATE dbo.sqlwatch_meta_check SET last_check_status = 'CRITICAL';
+    SET @n = (SELECT COUNT(*) FROM adba.vw_accepted_risk);
+    EXEC tSQLt.AssertEquals 0, @n, N'worse than what was accepted';
+    EXEC adba.usp_risk_accept @check_id = -124, @reason = N'still needed for now', @days = 30, @actor = N'app:sam';
+    SET @n = (SELECT COUNT(*) FROM adba.vw_accepted_risk);
+    EXEC tSQLt.AssertEquals 1, @n, N'accepted as critical';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a fix that found its work done is not reported as done]
+AS
+BEGIN
+    DECLARE @id BIGINT;
+    EXEC aDBATests.setup_change @tier = N'SAFE_AUTO', @script = N'SET @after_snapshot = N''{"skipped":"it was done already"}'';', @change_id = @id OUTPUT;
+    EXEC adba.usp_remediation_worker;
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE change_id = @id AND state = N'cancelled' AND closed_outcome = N'cancelled'
+                   AND closed_by = N'system' AND closed_note = N'Not needed: it was done already.')
+        EXEC tSQLt.Fail 'the change says that nothing was done, and why.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test changing how a fix runs withdraws only the requests it settles]
+AS
+BEGIN
+    DECLARE @id BIGINT, @state NVARCHAR (24), @status NVARCHAR (24);
+    EXEC aDBATests.setup_change @change_id = @id OUTPUT;
+    EXEC adba.usp_change_withdraw @actor = N'app:sam';
+    SET @state = (SELECT state FROM adba.change_request WHERE change_id = @id);
+    EXEC tSQLt.AssertEqualsString N'awaiting_approval', @state, N'the fix still asks';
+
+    UPDATE adba.action_catalog SET tier = N'SAFE_AUTO' WHERE action_code = N'act';
+    UPDATE adba.remediation_audit SET guard_results = N'[{"guard":"g","passed":false}]' WHERE change_id = @id;
+    EXEC adba.usp_change_withdraw @actor = N'app:sam';
+    SET @state = (SELECT state FROM adba.change_request WHERE change_id = @id);
+    EXEC tSQLt.AssertEqualsString N'awaiting_approval', @state, N'a safety rule sent it to a person';
+
+    UPDATE adba.remediation_audit SET guard_results = NULL;
+    UPDATE adba.change_request SET requested_by = N'app:kim';
+    EXEC adba.usp_change_withdraw @actor = N'app:sam';
+    SET @state = (SELECT state FROM adba.change_request WHERE change_id = @id);
+    EXEC tSQLt.AssertEqualsString N'awaiting_approval', @state, N'a person asked for it';
+
+    UPDATE adba.change_request SET requested_by = N'system';
+    EXEC adba.usp_change_withdraw @actor = N'app:sam';
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE change_id = @id AND state = N'cancelled' AND closed_by = N'system' AND closed_note LIKE N'Withdrawn: aDBA may now%')
+        EXEC tSQLt.Fail 'the fix is automatic now.';
+    SET @status = (SELECT status FROM adba.approval);
+    EXEC tSQLt.AssertEqualsString N'expired', @status;
+    IF EXISTS (SELECT 1 FROM adba.incident WHERE status = N'open') EXEC tSQLt.Fail 'an open incident would hold the fix up.';
+    IF NOT EXISTS (SELECT 1 FROM adba.remediation_audit WHERE change_id = @id AND actor = N'app:sam' AND outcome = N'blocked')
+        EXEC tSQLt.Fail 'the record names who changed the setting.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test switching to automatic lets waiting fixes run]
+AS
+BEGIN
+    DECLARE @n INT;
+    EXEC aDBATests.setup_two_overdue;
+    EXEC adba.usp_process_remediations @at_local = '2026-06-29 03:00:00';
+    SET @n = (SELECT COUNT(*) FROM adba.change_request WHERE state = N'awaiting_approval');
+    IF @n = 0 EXEC tSQLt.Fail 'the test needs waiting requests.';
+    EXEC adba.usp_set_remediation_mode @mode = N'auto_within_windows', @actor = N'app:sam';
+    SET @n = (SELECT COUNT(*) FROM adba.change_request WHERE state = N'awaiting_approval');
+    EXEC tSQLt.AssertEquals 0, @n;
+    EXEC adba.usp_process_remediations @at_local = '2026-06-29 03:05:00';
+    SET @n = (SELECT COUNT(*) FROM adba.change_request WHERE state = N'scheduled');
+    IF @n = 0 EXEC tSQLt.Fail 'the next run does them without asking.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a request can choose not to wait for a window, but not to ignore a blackout]
+AS
+BEGIN
+    DECLARE @db SYSNAME = DB_NAME(), @id BIGINT, @doc NVARCHAR (MAX), @wait BIT;
+    DELETE FROM adba.maintenance_window;
+    INSERT INTO adba.maintenance_window (name, window_type, days_of_week, start_time, end_time, enabled)
+    VALUES (N'night', N'maintenance', 127, '01:00', '05:00', 1), (N'noon', N'blackout', 127, '12:00', '13:00', 1);
+    EXEC adba.usp_change_raise @action_code = N'run_checkdb', @reason = N'before the upgrade', @requested_by = N'app:sam',
+        @database_name = @db, @run_now = 1, @change_id = @id OUTPUT;
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE change_id = @id AND JSON_VALUE(params, N'$.run_now') = N'true'
+                   AND risk_summary LIKE N'%does not wait for a maintenance window%')
+        EXEC tSQLt.Fail 'the person who approves sees that it does not wait.';
+    SET @doc = (SELECT action_code, params = JSON_QUERY(params) FROM adba.change_request WHERE change_id = @id FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+    SET @wait = (SELECT must_wait FROM adba.ufn_approved_action_wait(@doc, @@SERVERNAME, '2026-06-29 10:00'));
+    EXEC tSQLt.AssertEquals 0, @wait, N'outside the window';
+    SET @wait = (SELECT must_wait FROM adba.ufn_approved_action_wait(@doc, @@SERVERNAME, '2026-06-29 12:30'));
+    EXEC tSQLt.AssertEquals 1, @wait, N'in the blackout';
+    SET @doc = JSON_MODIFY(@doc, N'$.params.run_now', NULL);
+    SET @wait = (SELECT must_wait FROM adba.ufn_approved_action_wait(@doc, @@SERVERNAME, '2026-06-29 10:00'));
+    EXEC tSQLt.AssertEquals 1, @wait, N'without the choice it waits';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a person can ask for a fix while aDBA only watches]
+AS
+BEGIN
+    DECLARE @db SYSNAME = DB_NAME(), @id BIGINT;
+    EXEC adba.usp_set_remediation_mode @mode = N'detect_only', @actor = N'app:sam';
+    EXEC adba.usp_change_raise @action_code = N'run_checkdb', @reason = N'before the upgrade', @requested_by = N'app:sam', @database_name = @db, @change_id = @id OUTPUT;
+    IF NOT EXISTS (SELECT 1 FROM adba.change_request WHERE change_id = @id AND state = N'awaiting_approval') EXEC tSQLt.Fail 'it waits for a decision.';
+    -- A fix that someone switched off on its own stays off for everybody.
+    EXEC adba.usp_set_remediation_mode @mode = N'approval', @actor = N'app:sam';
+    EXEC adba.usp_set_action @action_code = N'update_statistics', @setting = N'off', @actor = N'app:sam';
+    EXEC tSQLt.ExpectException @ExpectedErrorNumber = 50100;
+    EXEC adba.usp_change_raise @action_code = N'update_statistics', @reason = N'before the upgrade', @requested_by = N'app:sam', @database_name = @db,
+        @schema_name = N'adba', @object_name = N'config';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test while aDBA only watches the worker runs only what a person asked for]
+AS
+BEGIN
+    DECLARE @id BIGINT, @hash VARBINARY (32) = 0x0E, @result NVARCHAR (24), @approval BIGINT, @state NVARCHAR (24), @by SYSNAME = N'system';
+    WHILE @by IS NOT NULL
+    BEGIN
+        DELETE FROM adba.action_catalog WHERE action_code = N'act';
+        EXEC aDBATests.setup_change @change_id = @id OUTPUT, @hash = @hash;
+        EXEC adba.usp_approval_decide @token_hash = @hash, @decision = N'approve', @approver = N'app:alex', @result = @result OUTPUT, @approval_id = @approval OUTPUT;
+        UPDATE adba.change_request SET requested_by = @by WHERE change_id = @id;
+        UPDATE adba.action_catalog SET enabled = 0, auto_allowed = 1 WHERE action_code = N'act';
+        DELETE FROM adba.config WHERE config_key = N'remediation_mode';
+        INSERT INTO adba.config (config_key, config_value, data_type) VALUES (N'remediation_mode', N'detect_only', N'string');
+        EXEC adba.usp_remediation_worker;
+        SET @state = (SELECT state FROM adba.change_request WHERE change_id = @id);
+        IF @by = N'system' AND @state = N'implemented' EXEC tSQLt.Fail 'aDBA does nothing of its own accord.';
+        IF @by <> N'system' EXEC tSQLt.AssertEqualsString N'implemented', @state;
+        SET @by = CASE WHEN @by = N'system' THEN N'app:sam' END;
+        DELETE FROM adba.approval; DELETE FROM adba.incident; DELETE FROM adba.change_request;
+    END;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test the next window is one that a blackout leaves open]
+AS
+BEGIN
+    DECLARE @next DATETIME2 (0), @want DATETIME2 (0) = '2026-07-02 03:00:00';
+    EXEC tSQLt.FakeTable @TableName = N'adba.maintenance_window';
+    -- 2026-06-29 is a Monday.
+    INSERT INTO adba.maintenance_window (window_id, name, window_type, days_of_week, start_time, end_time, active_from_date, active_to_date, enabled)
+    VALUES (1, N'night', N'maintenance', 127, '01:00', '05:00', NULL, NULL, 1),
+           (2, N'month end', N'blackout', 127, '00:00', '23:59:59', '2026-06-30', '2026-07-01', 1),
+           (3, N'half the night', N'blackout', 127, '00:30', '03:00', '2026-07-02', '2026-07-02', 1);
+    SET @next = (SELECT DATEADD(MINUTE, DATEDIFF(MINUTE, SYSUTCDATETIME(), SYSDATETIME()), next_open_utc) FROM adba.ufn_window_resolve('2026-06-29 12:00', NULL, N'instance'));
+    EXEC tSQLt.AssertEquals @want, @next, N'when the blackout over the window ends';
+    DELETE FROM adba.maintenance_window WHERE window_id > 1;
+    SET @next = (SELECT DATEADD(MINUTE, DATEDIFF(MINUTE, SYSUTCDATETIME(), SYSDATETIME()), next_open_utc) FROM adba.ufn_window_resolve('2026-06-29 12:00', NULL, N'instance'));
+    SET @want = '2026-06-30 01:00:00';
+    EXEC tSQLt.AssertEquals @want, @next;
+    INSERT INTO adba.maintenance_window (window_id, name, window_type, days_of_week, start_time, end_time, enabled)
+    VALUES (4, N'always', N'blackout', 127, '00:00', '00:00', 1), (5, N'always, too', N'blackout', 127, '00:00', '23:59:59', 1);
+    SET @next = (SELECT DATEADD(MINUTE, DATEDIFF(MINUTE, SYSUTCDATETIME(), SYSDATETIME()), next_open_utc) FROM adba.ufn_window_resolve('2026-06-29 12:00', NULL, N'instance'));
+    IF @next IS NOT NULL EXEC tSQLt.Fail 'no window opens while a blackout covers them all.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test an approved settings fix changes only what it showed]
+AS
+BEGIN
+    DECLARE @before NVARCHAR (MAX), @after NVARCHAR (MAX), @settings NVARCHAR (MAX);
+    EXEC adba.usp_fix_config_drift @plan_only = 1, @before = @before OUTPUT, @settings = @settings OUTPUT;
+    IF @before <> N'[]' AND JSON_VALUE(@settings, N'$[0].new_value') IS NULL EXEC tSQLt.Fail 'the plan gives both values.';
+    -- A request that showed something else: nothing that differs now was in it, so nothing is set.
+    INSERT INTO adba.change_request (sql_instance, action_code, tier, change_class, resolved_impact, state, requested_by, context)
+    VALUES ('x', N'fix_config_drift', N'APPROVAL', N'normal', N'NON_IMPACTING', N'implementing', N'system',
+            N'{"settings":[{"database":"no_such_db","setting":"auto shrink","old_value":"on","new_value":"off"}]}');
+    EXEC adba.usp_fix_config_drift @plan_only = 0, @before = @before OUTPUT, @after = @after OUTPUT;
+    EXEC tSQLt.AssertEqualsString N'[]', @before;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a fix put off before the windows changed is looked at again]
+AS
+BEGIN
+    DECLARE @n INT, @inst VARCHAR (32) = CONVERT(VARCHAR (32), SERVERPROPERTY('ServerName'));
+    EXEC aDBATests.setup_two_overdue;
+    UPDATE adba.action_catalog SET tier = N'SAFE_AUTO' WHERE action_code IN (N'run_backup', N'run_checkdb');
+    DELETE FROM adba.maintenance_window;
+    -- The window was closed at noon, and has since been moved so that it covers noon.
+    DECLARE @noon DATETIME2 (0) = CONVERT(DATETIME2 (0), SYSDATETIME());
+    INSERT INTO adba.maintenance_window (name, window_type, days_of_week, start_time, end_time, enabled, modified_utc)
+    VALUES (N'all day', N'maintenance', 127, '00:00', '23:59:59', 1, DATEADD(MINUTE, -1, SYSUTCDATETIME()));
+    INSERT INTO adba.remediation_audit (sql_instance, action_code, tier, trigger_ref, outcome, actor, started_utc, completed_utc)
+    VALUES (@inst, N'run_backup', N'SAFE_AUTO', N'chk:B1:first_db', N'deferred', N'system', DATEADD(MINUTE, -10, SYSUTCDATETIME()), DATEADD(MINUTE, -10, SYSUTCDATETIME()));
+    EXEC adba.usp_process_remediations @at_local = @noon;
+    SET @n = (SELECT COUNT(*) FROM adba.change_request WHERE action_code = N'run_backup' AND target_ref = N'first_db');
+    EXEC tSQLt.AssertEquals 1, @n;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test nobody can hide from the setting trail or act as aDBA]
+AS
+BEGIN
+    DECLARE @n INT, @id BIGINT, @db SYSNAME = DB_NAME(), @result NVARCHAR (16);
+    DELETE FROM adba.catalog_audit;
+    CREATE USER adba_test_operator WITHOUT LOGIN;
+    ALTER ROLE adba_operator ADD MEMBER adba_test_operator;
+    EXECUTE AS USER = N'adba_test_operator';
+    EXEC adba.usp_set_config @setting_key = N'approved_action_max_wait_days', @value = N'9', @actor = N'aDBA publish';
+    REVERT;
+    SET @n = (SELECT COUNT(*) FROM adba.catalog_audit);
+    EXEC tSQLt.AssertEquals 1, @n, N'only the installer itself is left out of the trail';
+
+    EXEC adba.usp_change_raise @action_code = N'run_checkdb', @reason = N'before the upgrade', @requested_by = N'system', @database_name = @db, @change_id = @id OUTPUT;
+    IF EXISTS (SELECT 1 FROM adba.change_request WHERE requested_by = N'system') EXEC tSQLt.Fail 'a person cannot ask as system.';
+    IF EXISTS (SELECT 1 FROM adba.remediation_audit WHERE change_id = @id AND ISNULL(login_name, N'') <> ORIGINAL_LOGIN())
+        EXEC tSQLt.Fail 'the record names the SQL login too.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test one person can have twenty requests open]
+AS
+BEGIN
+    DECLARE @db SYSNAME = DB_NAME();
+    INSERT INTO adba.change_request (sql_instance, action_code, tier, change_class, resolved_impact, state, requested_by)
+    SELECT TOP (20) 'x', N'run_checkdb', N'APPROVAL', N'normal', N'NON_IMPACTING', N'awaiting_approval', N'app:sam' FROM sys.all_objects;
+    EXEC adba.usp_change_raise @action_code = N'run_checkdb', @reason = N'before the upgrade', @requested_by = N'app:kim', @database_name = @db;
+    EXEC tSQLt.ExpectException @ExpectedMessagePattern = N'You already have 20 open requests%', @ExpectedErrorNumber = 50100;
+    EXEC adba.usp_change_raise @action_code = N'run_backup', @reason = N'before the upgrade', @requested_by = N'app:sam', @database_name = @db, @backup_type = N'full';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test growing a file leaves room on the disk]
+AS
+BEGIN
+    -- The shipped template itself, on this database's own log file, asking for 16 TB.
+    DECLARE @sql NVARCHAR (MAX) = (SELECT script_template FROM adba.action_catalog WHERE action_code = N'grow_file'), @db SYSNAME = DB_NAME(),
+            @file SYSNAME = (SELECT name FROM sys.database_files WHERE file_id = 1), @b NVARCHAR (MAX), @a NVARCHAR (MAX);
+    IF @sql NOT LIKE N'%must stay free%' EXEC tSQLt.Fail 'the shipped template has the check.';
+    EXEC tSQLt.ExpectException @ExpectedMessagePattern = N'grow_file: refused, because only%must stay free', @ExpectedErrorNumber = 50025;
+    EXEC sys.sp_executesql @sql, N'@database_name sysname, @file_name sysname, @new_size_mb int, @before_snapshot nvarchar(max) OUTPUT, @after_snapshot nvarchar(max) OUTPUT',
+        @db, @file, 16777216, @b OUTPUT, @a OUTPUT;
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test housekeeping drops old finished changes and query text only]
+AS
+BEGIN
+    DECLARE @left NVARCHAR (100);
+    INSERT INTO adba.change_request (sql_instance, action_code, tier, change_class, resolved_impact, state, target_ref, closed_utc, context)
+    VALUES ('x', N'a', N'APPROVAL', N'normal', N'NON_IMPACTING', N'implemented', N'old', DATEADD(DAY, -800, SYSUTCDATETIME()), NULL),
+           ('x', N'a', N'APPROVAL', N'normal', N'NON_IMPACTING', N'implemented', N'recent', DATEADD(DAY, -40, SYSUTCDATETIME()), N'{"last_query":"SELECT 1","blocker_login":"kim"}'),
+           ('x', N'a', N'APPROVAL', N'normal', N'NON_IMPACTING', N'awaiting_approval', N'open', NULL, N'{"last_query":"SELECT 1"}');
+    EXEC adba.usp_housekeeping;
+    SET @left = (SELECT STRING_AGG(CONCAT(target_ref, N'=', ISNULL(JSON_VALUE(context, N'$.last_query'), N'none')), N',') WITHIN GROUP (ORDER BY target_ref) FROM adba.change_request WHERE sql_instance = 'x');
+    EXEC tSQLt.AssertEqualsString N'open=SELECT 1,recent=none', @left;
 END;
 GO
 

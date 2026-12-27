@@ -7,7 +7,7 @@
     (re-sending a still-pending approval rotates the token; the old link dies, the new
     link works):
 
-      1. Start scripts/Start-aDBAApprovalEndpoint.ps1 -Database aDBA_demo in the
+      1. Start scripts/Start-aDBAApp.ps1 -Database aDBA_demo in the
          background (requires the HMAC key; refuses to start otherwise).
       2. Capture LINK_A: the Approve URL from the FIRST approval email in smtp4dev.
       3. While the approval is STILL pending, re-send (07 -SkipProcess) so the sender's
@@ -63,7 +63,7 @@ if ([string]::IsNullOrWhiteSpace($SqlInstance)) {
 }
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$endpoint = Join-Path $repoRoot 'scripts/Start-aDBAApprovalEndpoint.ps1'
+$endpoint = Join-Path $repoRoot 'scripts/Start-aDBAApp.ps1'
 $notify07 = Join-Path $PSScriptRoot '07_notify_send.ps1'
 
 function Get-ApproveUrlFromSmtp4Dev {
@@ -95,7 +95,7 @@ try {
     # 1) endpoint up -------------------------------------------------------------
     if (-not $NoStartEndpoint) {
         Write-Step -Message 'STEP 1 - start approval endpoint (detached process)'
-        if ($PSCmdlet.ShouldProcess($Prefix, 'Start-aDBAApprovalEndpoint (detached pwsh)')) {
+        if ($PSCmdlet.ShouldProcess($Prefix, 'Start-aDBAApp (detached pwsh)')) {
             # Launch the endpoint in its own pwsh process so this driver can poll it.
             $procArgs = @(
                 '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $endpoint,

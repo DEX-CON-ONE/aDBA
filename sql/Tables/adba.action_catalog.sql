@@ -78,6 +78,9 @@ CREATE TABLE [adba].[action_catalog]
         CONSTRAINT [DF_adba_action_catalog_valreq] DEFAULT (N'advisory'),
     [change_class]           NVARCHAR (16)  NOT NULL
         CONSTRAINT [DF_adba_action_catalog_chgclass] DEFAULT (N'normal'),
+    -- May this action ever run without a person (ADR-005 allowlist)? Part of the shipped catalogue:
+    -- adba.usp_set_action and adba.usp_set_remediation_mode refuse SAFE_AUTO where it is 0.
+    [auto_allowed]          BIT             NOT NULL CONSTRAINT [DF_adba_action_catalog_auto_allowed] DEFAULT ((0)),
     [modified_utc]          DATETIME2 (3)   NOT NULL CONSTRAINT [DF_adba_action_catalog_modified_utc] DEFAULT (SYSUTCDATETIME()),
     [modified_by]           SYSNAME         NOT NULL CONSTRAINT [DF_adba_action_catalog_modified_by]  DEFAULT (SUSER_SNAME()),
     CONSTRAINT [PK_adba_action_catalog] PRIMARY KEY CLUSTERED ([action_code] ASC),

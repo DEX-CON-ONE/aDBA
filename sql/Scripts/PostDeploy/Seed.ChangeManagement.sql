@@ -10,10 +10,9 @@
        shipped classification so a customer who edited script_template keeps their edit while
        the impact model stays in sync with the documented canon. This mirrors how tier itself
        is a fixed part of the shipped catalog, not an operator-tunable field.
-    2. CM-3a config keys: change_managed rung + friends, seeded as their v1 DEFAULT (documented
-       "reserved — activates in v1.1"). Zero behaviour change: change_request_always defaults 0,
-       remediation_mode is untouched by this seed (Seed.Config.sql already owns it and this file
-       must not fight that ownership — so these are ADDITIVE new keys only).
+       auto_allowed is the ADR-005 allowlist: the only actions that may run without a person. A new
+       action needs a row here, and stays APPROVAL-only until it is added with auto_allowed = 1.
+    2. Config keys for the parts of the design that are not built yet (documented "reserved").
 
   SECURITY (ADR-010): no secrets. No instance-specific data.
 */
@@ -26,43 +25,41 @@
 UPDATE tgt
     SET tgt.service_impact         = src.service_impact,
         tgt.validation_requirement = src.validation_requirement,
-        tgt.change_class           = src.change_class
+        tgt.change_class           = src.change_class,
+        tgt.auto_allowed           = src.auto_allowed
 FROM [adba].[action_catalog] AS tgt
 JOIN (VALUES
-        -- action_code           service_impact             validation_requirement  change_class
-        (N'update_statistics', N'PERFORMANCE_IMPACTING', N'advisory',      N'standard'),
-        (N'clear_single_plan', N'NON_IMPACTING',          N'not_applicable', N'standard'),
-        (N'cycle_errorlog',    N'NON_IMPACTING',          N'not_applicable', N'standard'),
-        (N'retry_job',         N'NON_IMPACTING',          N'not_applicable', N'standard'),
+        -- action_code           service_impact             validation_requirement  change_class  auto_allowed
+        (N'update_statistics', N'PERFORMANCE_IMPACTING', N'advisory',      N'standard', 1),
+        (N'clear_single_plan', N'NON_IMPACTING',          N'not_applicable', N'standard', 1),
+        (N'cycle_errorlog',    N'NON_IMPACTING',          N'not_applicable', N'standard', 1),
+        (N'retry_job',         N'NON_IMPACTING',          N'not_applicable', N'standard', 1),
         -- grow_file: CONDITIONAL in the design (data+IFI=NON_IMPACTING, log/large=PERFORMANCE);
         -- v1 resolves CONDITIONAL to its documented worst-case class statically (no guard probe
         -- yet — v1.1), so it is seeded PERFORMANCE_IMPACTING (not the maximal SERVICE_AFFECTING:
         -- a file-grow is never service-affecting on its own, per the design's own rationale).
-        (N'grow_file',         N'PERFORMANCE_IMPACTING', N'not_applicable', N'standard'),
-        (N'run_backup',        N'PERFORMANCE_IMPACTING', N'not_applicable', N'standard'),
-        (N'run_checkdb',       N'PERFORMANCE_IMPACTING', N'advisory',      N'standard'),
-        (N'index_rebuild',     N'SERVICE_AFFECTING',     N'required',      N'normal'),
-        (N'kill_blocker',      N'SERVICE_AFFECTING',     N'not_applicable', N'emergency'),
-        (N'repair_corruption', N'SERVICE_AFFECTING',     N'not_applicable', N'emergency'),
-        (N'fix_config_drift',  N'PERFORMANCE_IMPACTING', N'advisory',      N'normal'),
-        (N'remove_crash_dumps', N'NON_IMPACTING',        N'not_applicable', N'standard')
-     ) AS src ([action_code], [service_impact], [validation_requirement], [change_class])
+        (N'grow_file',         N'PERFORMANCE_IMPACTING', N'not_applicable', N'standard', 0),
+        (N'run_backup',        N'PERFORMANCE_IMPACTING', N'not_applicable', N'standard', 1),
+        (N'run_checkdb',       N'PERFORMANCE_IMPACTING', N'advisory',      N'standard', 1),
+        (N'index_rebuild',     N'SERVICE_AFFECTING',     N'required',      N'normal', 0),
+        (N'kill_blocker',      N'SERVICE_AFFECTING',     N'not_applicable', N'emergency', 1),
+        (N'repair_corruption', N'SERVICE_AFFECTING',     N'not_applicable', N'emergency', 0),
+        (N'fix_config_drift',  N'PERFORMANCE_IMPACTING', N'advisory',      N'normal', 0),
+        (N'remove_crash_dumps', N'NON_IMPACTING',        N'not_applicable', N'standard', 0)
+     ) AS src ([action_code], [service_impact], [validation_requirement], [change_class], [auto_allowed])
     ON tgt.[action_code] = src.[action_code]
 WHERE tgt.[service_impact]         <> src.[service_impact]
    OR tgt.[validation_requirement] <> src.[validation_requirement]
-   OR tgt.[change_class]           <> src.[change_class];
+   OR tgt.[change_class]           <> src.[change_class]
+   OR tgt.[auto_allowed]           <> src.[auto_allowed];
 GO
 
 -------------------------------------------------------------------------------
--- CM-3a config keys (adba.config): change_managed rung + scheduling/validation dials.
--- All ADDITIVE — Seed.Config.sql owns remediation_mode itself and is not touched here.
--- Every key documented "reserved" is accepted by the config surface but has ZERO live
--- reader in v1 (CM-3a AC2: no code path writes/reads these for behaviour yet).
+-- Config keys for the parts of change management that are not built yet. Nothing reads them.
 -------------------------------------------------------------------------------
 MERGE [adba].[config] AS tgt
 USING (VALUES
         -- key                                       value   data_type  description                                                                          is_secret_ref
-        (N'change_request_always',                   N'0',   N'bool',   N'Reserved (v1.1): create adba.change_request rows even below change_managed mode.',    0),
         (N'change_authority_default',                 N'native', N'string', N'Reserved (v1.1): instance default change_authority (native|external|dual_mirror).', 0),
         (N'change_approvals_required_default',        N'1',   N'int',    N'Reserved (v1.1): default native CAB size (adba.application.approvals_required).',     0),
         (N'change_validation_enforce',                N'1',   N'bool',   N'Reserved (v1.1): honour action_catalog.validation_requirement (0 = advisory-only).',  0),

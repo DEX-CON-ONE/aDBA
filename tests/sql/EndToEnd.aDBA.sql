@@ -148,6 +148,23 @@ EXEC #expect @ok, N'the full backup alert clears';
 EXEC adba.usp_run_backup N'aDBA_e2e_simple', N'FULL';
 SET @ok = IIF(dbo.e2e_backups(N'aDBA_e2e_simple', 'D') = 1, 1, 0);
 EXEC #expect @ok, N'a second full within the hour is skipped';
+DECLARE @cid BIGINT;
+EXEC adba.usp_change_raise @action_code = N'run_backup', @reason = N'before the upgrade', @requested_by = N'app:sam',
+    @database_name = N'aDBA_e2e_simple', @backup_type = N'full', @run_now = 1, @change_id = @cid OUTPUT;
+DECLARE @tok VARBINARY (32) = HASHBYTES('SHA2_256', CONVERT(NVARCHAR (36), NEWID())), @res NVARCHAR (24), @aid BIGINT;
+UPDATE adba.approval SET token_hash = @tok WHERE approval_id = (SELECT approval_id FROM adba.change_request WHERE change_id = @cid);
+EXEC adba.usp_approval_decide @token_hash = @tok, @decision = N'approve', @approver = N'app:kim', @result = @res OUTPUT, @approval_id = @aid OUTPUT;
+EXEC adba.usp_remediation_worker @max_items = 25, @at_local = '2026-06-29 12:00:00';
+SET @ok = IIF(dbo.e2e_backups(N'aDBA_e2e_simple', 'D') = 2
+              AND EXISTS (SELECT 1 FROM adba.change_request WHERE change_id = @cid AND state = N'implemented'), 1, 0);
+EXEC #expect @ok, N'a backup that a person asked for is taken all the same, and at once if they chose that';
+UPDATE adba.config SET config_value = N'/no/such/folder/' WHERE config_key = N'backup_destination';
+SET @r = N'';
+BEGIN TRY EXEC adba.usp_run_backup N'aDBA_e2e_full', N'LOG'; END TRY BEGIN CATCH SET @r = ERROR_MESSAGE(); END CATCH;
+UPDATE adba.config SET config_value = @dir WHERE config_key = N'backup_destination';
+PRINT @r;
+SET @ok = IIF(@r LIKE N'%perating system error%', 1, 0);
+EXEC #expect @ok, N'a failed backup says why';
 UPDATE msdb.dbo.backupset SET backup_start_date = DATEADD(HOUR, -2, backup_start_date), backup_finish_date = DATEADD(HOUR, -2, backup_finish_date)
 WHERE database_name = N'aDBA_e2e_full' AND type = 'D';
 UPDATE adba.config SET config_value = N'999999999' WHERE config_key = N'backup_min_free_mb';
@@ -280,6 +297,7 @@ UPDATE adba.maintenance_window SET days_of_week = 127 WHERE name = N'Default nig
 -- CHECKDB: the check result stays as it was all night, but each database is checked once.
 UPDATE dbo.sqlwatch_meta_check SET last_check_status = NULL;
 UPDATE dbo.sqlwatch_meta_check SET last_check_status = 'WARNING', last_check_value = 8 WHERE check_id = @c1;
+UPDATE dbo.sqlwatch_config_check SET check_enabled = 1;   -- #check left only one on, and a check that is off is not acted on
 UPDATE adba.config SET config_value = N'0' WHERE config_key = N'remediation_reopen_after_minutes';
 EXEC #cycle; EXEC #cycle; EXEC #cycle; EXEC #cycle; EXEC #cycle; EXEC #cycle;
 SELECT @n = COUNT(*) FROM adba.remediation_audit WHERE action_code = N'run_checkdb' AND after_snapshot IS NOT NULL AND outcome = N'success';

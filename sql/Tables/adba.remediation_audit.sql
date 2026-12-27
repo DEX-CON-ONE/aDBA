@@ -48,6 +48,9 @@ CREATE TABLE [adba].[remediation_audit]
     [change_id]       BIGINT          NULL,
     [started_utc]     DATETIME2 (3)   NOT NULL CONSTRAINT [DF_adba_remediation_audit_started_utc] DEFAULT (SYSUTCDATETIME()),
     [completed_utc]   DATETIME2 (3)   NULL,
+    -- The SQL login that wrote the row. actor is the person it names; the login cannot be made up.
+    -- Empty in rows from before this column existed. Last, so that an upgrade adds it without rebuilding the table.
+    [login_name]      SYSNAME         NULL CONSTRAINT [DF_adba_remediation_audit_login] DEFAULT (ORIGINAL_LOGIN()),
     CONSTRAINT [PK_adba_remediation_audit] PRIMARY KEY CLUSTERED ([audit_id] ASC),
     -- window_id / approval_id / change_id are kept as LOGICAL references (no enforced FK):
     -- the audit ledger is append-only and must survive maintenance-window / approval /

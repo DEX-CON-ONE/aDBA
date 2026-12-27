@@ -1,6 +1,6 @@
 name: Browser tests
 
-# Drives the real approval endpoint (scripts/Start-aDBAApprovalEndpoint.ps1) in a browser
+# Drives the real app (scripts/Start-aDBAApp.ps1) in a browser
 # against a disposable SQL Server container.
 #
 # SECURITY: this must stay on GitHub-hosted runners. In a public repository anyone can open a
@@ -69,7 +69,7 @@ jobs:
           npm ci
           npx playwright install chromium --with-deps
 
-      - name: Publish the database and start the approval endpoint
+      - name: Publish the database and start the app
         shell: pwsh
         run: ./tests/browser/Start-TestEndpoint.ps1 -RunDir $env:RUN_DIR -SqlInstance 'localhost,14333' -Database $env:TEST_DB_NAME -Port 9001
 

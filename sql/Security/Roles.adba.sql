@@ -6,7 +6,10 @@
 --   adba_reader    the health report and dashboards. The report also needs VIEW SERVER STATE,
 --                  to read which availability group replica owns each database.
 --   adba_sender    scripts/Send-aDBANotifications.ps1.
---   adba_approver  scripts/Start-aDBAApprovalEndpoint.ps1.
+--   adba_approver  the app (scripts/Start-aDBAApp.ps1): decide, raise and cancel changes.
+--   adba_operator  the app's Settings page: change settings, windows, alert routes, the mode,
+--                  quiet periods and accepted risks, each through its own procedure. Without
+--                  it the Settings page is read-only.
 --   adba_rollup_receiver  scripts/Start-aDBARollupReceiver.ps1, on a central server.
 --
 -- None of them can write adba.action_catalog, adba.config or the action queue, run
@@ -14,8 +17,11 @@
 -- adba.usp_approval_decide, which only adba_approver can run.
 --
 -- The worker has no role. It runs the catalogue's own SQL (backups, index rebuilds, CHECKDB),
--- so its job keeps an administrator as owner. Quiet periods (adba.usp_quiet_start) hold alerts
--- back, so no role can start one either.
+-- so its job keeps an administrator as owner.
+--
+-- adba_operator can decide what aDBA does on its own, within the allowlist in ADR-005, and can hold
+-- alerts back. Treat it like the approver role: give it to the app, or to people you would trust
+-- with those settings. Where backups are written stays outside it.
 -- =============================================================================
 CREATE ROLE [adba_service] AUTHORIZATION [dbo];
 GO
@@ -24,6 +30,8 @@ GO
 CREATE ROLE [adba_sender] AUTHORIZATION [dbo];
 GO
 CREATE ROLE [adba_approver] AUTHORIZATION [dbo];
+GO
+CREATE ROLE [adba_operator] AUTHORIZATION [dbo];
 GO
 CREATE ROLE [adba_rollup_receiver] AUTHORIZATION [dbo];
 GO
@@ -103,6 +111,36 @@ GO
 GRANT UPDATE ON [adba].[approval] ([token_hash], [expires_utc]) TO [adba_approver];
 GO
 GRANT EXECUTE ON [adba].[usp_approval_decide] TO [adba_approver];
+GO
+GRANT EXECUTE ON [adba].[usp_change_raise] TO [adba_approver];
+GO
+GRANT EXECUTE ON [adba].[usp_change_cancel] TO [adba_approver];
+GO
+
+-- adba_operator
+GRANT SELECT ON SCHEMA::[adba] TO [adba_operator];
+GO
+GRANT EXECUTE ON [adba].[usp_set_remediation_mode] TO [adba_operator];
+GO
+GRANT EXECUTE ON [adba].[usp_set_action] TO [adba_operator];
+GO
+GRANT EXECUTE ON [adba].[usp_set_config] TO [adba_operator];
+GO
+GRANT EXECUTE ON [adba].[usp_set_check] TO [adba_operator];
+GO
+GRANT EXECUTE ON [adba].[usp_set_allowed_programs] TO [adba_operator];
+GO
+GRANT EXECUTE ON [adba].[usp_window_save] TO [adba_operator];
+GO
+GRANT EXECUTE ON [adba].[usp_set_route] TO [adba_operator];
+GO
+GRANT EXECUTE ON [adba].[usp_quiet_start] TO [adba_operator];
+GO
+GRANT EXECUTE ON [adba].[usp_quiet_stop] TO [adba_operator];
+GO
+GRANT EXECUTE ON [adba].[usp_risk_accept] TO [adba_operator];
+GO
+GRANT EXECUTE ON [adba].[usp_risk_revoke] TO [adba_operator];
 GO
 
 -- adba_rollup_receiver: hands over a summary and says that it is running. It can read no table.

@@ -9,9 +9,11 @@ solo DBA to a full ITIL process.
 |---|---|
 | Impact, validation and change classes on every shipped action (§2) | Shipped. Recorded in the audit trail for every dispatch |
 | Application and environment registry, scoped windows, blackouts (§1, §3) | Shipped. Per-application action overrides (`adba.app_action_override`) are stored but not read yet |
-| `adba.change_request`, `adba.change_validation`, `adba.catalog_audit` and the metric views (§4, §5, §7, §11) | Tables and views shipped, but nothing writes change requests yet, so the views report zero |
-| `change_managed` mode and the change-request workflow (§4, §8) | Not yet available. Planned for v1.1 |
-| Configuration keys starting `change_` (§8) | Present and marked "Reserved". They have no effect yet |
+| `adba.change_request` (§4) | Shipped, in every mode. One row for each change aDBA proposes or queues, and for each one a person requests in the app: who asked and why, risk, decision, result. States in use: `awaiting_approval`, `scheduled`, `implementing`, then `implemented`, `failed`, `rejected` or `cancelled` |
+| `adba.catalog_audit` (§11) | Shipped. Every changed setting, window, route, action, check and accepted risk, with who changed it |
+| `adba.change_validation` and the metric views (§5, §7) | Tables and views shipped. Nothing writes validations yet |
+| `change_managed` mode, validation before approval and post-change review (§4, §5, §8) | Not yet available. Planned for v1.1 |
+| Configuration keys starting `change_` (§8) | Present and marked "Reserved", with no effect yet, except `change_retention_days`: how long finished changes are kept (730 days). `change_request_always` is not needed, because rows are always written |
 | ITSM connectors: ServiceNow, Jira Service Management, Azure DevOps (§6) | Not yet available. Planned for v1.2 |
 
 SQL shown for unshipped parts is a design sketch in the repository's house style: explicit-OR

@@ -43,7 +43,7 @@
 
 .PARAMETER ApprovalsUrl
     Optional http(s) URL of this instance's browser approvals dashboard
-    (Start-aDBAApprovalEndpoint.ps1's GET /approvals route). When supplied,
+    (the Changes page of Start-aDBAApp.ps1). When supplied,
     the approvals notice links to it.
 
 .PARAMETER FleetUrl
@@ -101,6 +101,7 @@ if ($PSScriptRoot) {
     Set-aDBACertificateTrust -TrustServerCertificate $TrustServerCertificate
 }
 Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath 'aDBAReportHtml.psm1') -Force
+Import-Module -Name (Join-Path -Path $PSScriptRoot -ChildPath 'aDBAAppData.psm1') -Force
 
 # ---------------------------------------------------------------------------
 # Same owner-editable branding block as Invoke-aDBAAudit.ps1, so a rebrand only
@@ -112,47 +113,6 @@ $BrandLinks = @{
     ConsultEmail  = 'info@sqloptimise.com'
     ConsultUrl    = ''
 }
-
-# Per-day state of every enabled check for the last 14 days, plus when each last passed.
-# Read-only, and separate from the proc so the page also works against an aDBA database
-# whose installed usp_health_report predates it.
-$HistoryQuery = @'
-SET NOCOUNT ON;
-SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
-DECLARE @inst VARCHAR(32) = CONVERT(VARCHAR(32), SERVERPROPERTY('ServerName'));
-WITH span AS
-(
-    SELECT check_id, first_seen_utc = MIN(snapshot_time),
-           last_ok_utc = MAX(CASE WHEN check_status = 'OK' THEN snapshot_time END)
-    FROM dbo.sqlwatch_logger_check WHERE sql_instance = @inst GROUP BY check_id
-),
-recent AS
-(
-    SELECT check_id, check_status, day_utc = CONVERT(DATE, snapshot_time),
-           rn = ROW_NUMBER() OVER (PARTITION BY check_id, CONVERT(DATE, snapshot_time) ORDER BY snapshot_time DESC),
-           worst = MAX(CASE check_status WHEN 'CRITICAL' THEN 3 WHEN 'WARNING' THEN 2 WHEN 'OK' THEN 1 ELSE 0 END)
-                   OVER (PARTITION BY check_id, CONVERT(DATE, snapshot_time))
-    FROM dbo.sqlwatch_logger_check
-    WHERE sql_instance = @inst AND snapshot_time >= DATEADD(DAY, -13, CONVERT(DATE, SYSUTCDATETIME()))
-)
-SELECT r.check_id, m.canon_ref, m.domain, m.severity, cfg.check_name, r.day_utc,
-       last_status = r.check_status,
-       worst_status = CASE r.worst WHEN 3 THEN 'CRITICAL' WHEN 2 THEN 'WARNING' WHEN 1 THEN 'OK' ELSE 'UNKNOWN' END,
-       s.last_ok_utc, s.first_seen_utc
-FROM recent r
-JOIN dbo.sqlwatch_config_check cfg ON cfg.check_id = r.check_id AND cfg.check_enabled = 1
-JOIN span s ON s.check_id = r.check_id
-CROSS APPLY
-(
-    SELECT TOP (1) cm.canon_ref, cm.domain, cm.severity
-    FROM adba.check_meta cm
-    WHERE cm.enabled = 1
-      AND (cm.check_id = r.check_id OR (cfg.check_template_id IS NOT NULL AND cm.check_template_id = cfg.check_template_id))
-    ORDER BY CASE WHEN cm.check_id = r.check_id THEN 0 ELSE 1 END
-) m
-WHERE r.rn = 1
-ORDER BY m.canon_ref, r.check_id, r.day_utc;
-'@
 
 # ===========================================================================
 # MAIN
@@ -194,39 +154,13 @@ try {
         exit 2
     }
 
-    # -------------------------------------------------------------------
-    # Call the proc, materialise ALL ordered result sets via a DataSet
-    # (System.Data.SqlClient.SqlDataAdapter.Fill(DataSet) is the standard
-    # multi-result-set capture pattern — each SELECT lands in Tables[N] in
-    # call order, matching the proc's documented ordering).
-    # -------------------------------------------------------------------
-    $cmd = $conn.CreateCommand()
-    $cmd.CommandText = 'EXEC adba.usp_health_report @RemediationLookbackHours = @lookback;'
-    $cmd.CommandTimeout = 60
-    [void]$cmd.Parameters.AddWithValue('@lookback', $RemediationLookbackHours)
-
-    $dataSet = [System.Data.DataSet]::new()
-    $adapter = [System.Data.SqlClient.SqlDataAdapter]::new($cmd)
-    [void]$adapter.Fill($dataSet)
-
-    if ($dataSet.Tables.Count -lt 6) {
-        throw ("adba.usp_health_report returned {0} result set(s), expected at least 6. Is the installed DACPAC up to date?" -f $dataSet.Tables.Count)
-    }
-
-    $history = [System.Data.DataTable]::new()
-    try {
-        $histCmd = $conn.CreateCommand()
-        $histCmd.CommandText = $HistoryQuery
-        $histCmd.CommandTimeout = 60
-        [void][System.Data.SqlClient.SqlDataAdapter]::new($histCmd).Fill($history)
-    }
-    catch {
-        Write-Warning ("Check history is unavailable, so the page has no trend or check grid: {0}" -f $_.Exception.Message)
-        $history = [System.Data.DataTable]::new()
-    }
+    $health = Get-aDBAHealthData -Connection $conn -RemediationLookbackHours $RemediationLookbackHours
+    foreach ($w in $health.Warnings) { Write-Warning $w }
+    $dataSet = $health.Report
+    $history = $(if ($health.History) { , $health.History } else { , [System.Data.DataTable]::new() })
 
     $html = ConvertTo-HealthReportHtml -Data $dataSet -History $history -SqlInstance $SqlInstance -Brand $BrandLinks `
-        -ApprovalsUrl $ApprovalsUrl -FleetUrl $FleetUrl -DisplayName $DisplayName
+        -ApprovalsUrl $ApprovalsUrl -FleetUrl $FleetUrl -DisplayName $DisplayName -Changes $health.Changes -Protection $health.Protection -FailedJobs $health.FailedJobs
 
     if (-not $OutputPath) {
         $safeInstance = ($SqlInstance -replace '[\\/:,]', '_')

@@ -50,15 +50,17 @@ The load-bearing commitments, with anything not built yet marked:
   SQL Agent proxy credentials — never in `adba.config`, never committed. CI enforces a
   secret-scan gate on every push.
 - **Outbound-only from the SQL engine.** The engine makes no inbound HTTP surface; the
-  approval endpoint is a separate, small service. No `xp_cmdshell`, no
+  app is a separate, small service. No `xp_cmdshell`, no
   SQLCLR HTTP, no CLR at all (`TRUSTWORTHY=OFF`; verified in the DACPAC model).
 - **Blast-radius controls on every mutation.** Tiered remediation (SAFE_AUTO vs APPROVAL),
   deterministic guards, maintenance windows, reversibility capture, and an append-only audit
   ledger. Corruption is never auto-repaired; session kills are allowlist+guard-gated.
-- **Approval integrity.** The approvals page needs a sign-in, locks a name for 15 minutes after
-  five wrong passwords from one address, and records who decided. Emailed links are random, single-use, time-limited and
-  HMAC-signed, and opening one decides nothing until its button is pressed. The endpoint only
-  records the decision; it executes nothing itself. It has no TLS of its own, so put a TLS
+- **The app and approvals.** The app needs a sign-in, locks a name for 15 minutes after five wrong
+  passwords from one address, and records who decided or changed a setting. People are `approver`
+  (decide, request and cancel changes) or `admin` (also change settings and accept risks). Emailed links are random, single-use, time-limited and
+  HMAC-signed, and opening one decides nothing until its button is pressed. The app only
+  records decisions and settings; the worker in SQL Server runs the approved fix. What a setting may be is checked in the
+  database, and where backups are written can only be changed on the server. It has no TLS of its own, so put a TLS
   reverse proxy in front before other machines use it, and start the page with
   `-ClientAddressHeader X-Forwarded-For` so that wrong passwords lock the visitor's address and not
   everybody's. Limit the request rate in the proxy too: the page serves one request at a time.

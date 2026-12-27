@@ -31,6 +31,8 @@
 --   Before dispatching we skip a check whose action already has an OPEN attempt for the SAME
 --   trigger_ref: a SAFE_AUTO item still on the queue (exec_status NULL/PROCESSING), OR a recent
 --   dispatch audit row (success/deferred within the look-back), OR an open APPROVAL incident.
+--   A change that a person denied or cancelled for the same trigger_ref is not proposed again for
+--   adba.config 'refused_change_pause_days' (default 7). The check keeps alerting meanwhile.
 --   So a blocker that stays blocked across consecutive 2-min ticks is dispatched ONCE, not every tick.
 --
 -- CONTEXT POPULATION (canon §2 — the facts each linked action needs):
@@ -88,26 +90,15 @@ BEGIN
     DECLARE @reopen_after_min INT =
         TRY_CONVERT(INT, (SELECT config_value FROM adba.config WHERE config_key = N'remediation_reopen_after_minutes'));
     SET @reopen_after_min = ISNULL(@reopen_after_min, 60);
+    -- How long a change that a person denied or cancelled is not proposed again.
+    DECLARE @refused_pause_days INT = ISNULL(TRY_CONVERT(INT,
+        (SELECT config_value FROM adba.config WHERE config_key = N'refused_change_pause_days')), 7);
 
     IF @debug = 0
     BEGIN
         EXEC adba.usp_approval_expire;
 
-        -- Only the worker fills completed_utc on a success; the dispatcher's own row leaves it NULL.
-        UPDATE mc
-            SET last_check_date = NULL
-        FROM dbo.sqlwatch_meta_check mc
-        LEFT JOIN dbo.sqlwatch_config_check cfg ON cfg.check_id = mc.check_id
-        JOIN adba.check_meta m
-            ON m.check_id = mc.check_id OR m.check_template_id = cfg.check_template_id
-        WHERE mc.sql_instance = @sql_instance
-          AND EXISTS (SELECT 1 FROM adba.remediation_audit ra
-                      WHERE ra.sql_instance = @sql_instance
-                        AND ra.action_code = m.action_code
-                        AND ra.outcome = N'success'
-                        AND ra.completed_utc > mc.last_check_date
-                        AND ( mc.base_object_name IS NULL
-                              OR ra.trigger_ref = CONCAT(N'chk:', m.canon_ref, N':', mc.base_object_name) ));
+        EXEC adba.usp_recheck_fixed;
     END;
 
     -- Is a server-wide maintenance window open, and how long until the next one opens?
@@ -117,6 +108,8 @@ BEGIN
            @next_window_h = DATEDIFF(MINUTE, @at_local, DATEADD(MINUTE, @utc_to_local_min, w.next_open_utc)) / 60.0
     FROM adba.ufn_window_resolve(@at_local, NULL, N'instance') w;
     SET @next_window_h = ISNULL(@next_window_h, 100000);   -- no later window is planned
+    -- A fix put off before someone changed the windows is looked at afresh: the new hours may allow it.
+    DECLARE @windows_changed_utc DATETIME2 (3) = ISNULL((SELECT MAX(modified_utc) FROM adba.maintenance_window), '1900-01-01');
 
     -- The breached, action-linked checks to consider this tick. We read the engine's
     -- per-check latest result (dbo.sqlwatch_meta_check) joined to the aDBA sidecar.
@@ -161,9 +154,17 @@ BEGIN
     WHERE mc.sql_instance = @sql_instance
       AND m.action_code IS NOT NULL
       AND mc.last_check_status IN ('WARNING', 'CRITICAL')
+      AND ISNULL(cfg.check_enabled, 1) = 1   -- a check switched off keeps its last result
       -- After a failover this server may hold a read-only copy of a database it reported on.
       AND NOT EXISTS (SELECT 1 FROM adba.vw_user_database u
-                      WHERE u.name = mc.base_object_name AND u.is_secondary = 1);
+                      WHERE u.name = mc.base_object_name AND u.is_secondary = 1)
+      -- Someone accepted this risk for now, so do not propose to fix it.
+      AND NOT EXISTS (SELECT 1 FROM adba.vw_accepted_risk ar WHERE ar.check_id = mc.check_id);
+
+    -- For the check in hand, what a person said no to lately and what is already open: the next worst
+    -- target is taken instead, so that one of them never holds up the other databases or tables.
+    -- The key is adba.change_request.target_ref. Filled again for each check.
+    CREATE TABLE #taken (target_ref NVARCHAR (512) COLLATE Latin1_General_BIN2 NOT NULL);
 
     -- Healthy B1 and C1 checks are looked at too while a window is open (run ahead, see above).
     IF @window_open = 1
@@ -177,7 +178,8 @@ BEGIN
         WHERE mc.sql_instance = @sql_instance
           AND mc.last_check_status = 'OK'
           AND ( (m.canon_ref = 'B1' AND m.action_code = N'run_backup')
-             OR (m.canon_ref = 'C1' AND m.action_code = N'run_checkdb') );
+             OR (m.canon_ref = 'C1' AND m.action_code = N'run_checkdb') )
+          AND NOT EXISTS (SELECT 1 FROM adba.vw_accepted_risk ar WHERE ar.check_id = mc.check_id);
 
     DECLARE @check_id BIGINT, @canon_ref VARCHAR (8), @action_code NVARCHAR (64),
             @status VARCHAR (50), @check_value REAL, @base_object_name NVARCHAR (128);
@@ -190,6 +192,15 @@ BEGIN
     WHILE @@FETCH_STATUS = 0
     BEGIN
         DECLARE @context NVARCHAR (MAX) = NULL;
+        TRUNCATE TABLE #taken;
+        INSERT INTO #taken (target_ref)
+        SELECT DISTINCT cr.target_ref
+        FROM adba.change_request cr
+        WHERE cr.sql_instance = @sql_instance AND cr.action_code = @action_code AND cr.target_ref IS NOT NULL
+          AND cr.trigger_ref LIKE N'chk:' + @canon_ref + N':%'
+          AND (cr.closed_utc IS NULL
+               OR (cr.closed_outcome IN (N'rejected', N'cancelled') AND cr.closed_by <> N'system'
+                   AND cr.closed_utc > DATEADD(DAY, -@refused_pause_days, SYSUTCDATETIME())));
         SELECT @run_ahead = CASE WHEN tier = N'SAFE_AUTO' THEN 1 ELSE 0 END FROM adba.action_catalog WHERE action_code = @action_code;
         -- An expanded per-DB check carries its database name in base_object_name; its dedup
         -- granularity is the DATABASE, so the trigger_ref is 'chk:<canon>:<db>' (e.g.
@@ -226,7 +237,22 @@ BEGIN
                                   block_seconds    = CONVERT(INT, wt.wait_duration_ms / 1000),
                                   victim_count     = vc.victims,
                                   -- open-tran log footprint for the small_rollback guard (bytes).
-                                  log_bytes        = ISNULL(lu.log_bytes, 0)
+                                  log_bytes        = ISNULL(lu.log_bytes, 0),
+                                  -- For the person who decides when a guard says no.
+                                  blocker_host     = bs.host_name,
+                                  blocker_database = DB_NAME(bs.database_id),
+                                  blocker_status   = bs.status,
+                                  open_transactions = bs.open_transaction_count,
+                                  last_request     = CONVERT(VARCHAR(19), bs.last_request_start_time, 120),
+                                  last_query       = LEFT(sq.text, 1000),
+                                  blocked          = JSON_QUERY((
+                                      SELECT TOP (5) session_id = vs.session_id, login = vs.login_name, host = vs.host_name,
+                                             program = vs.program_name, seconds = CONVERT(INT, vw.wait_duration_ms / 1000)
+                                      FROM sys.dm_os_waiting_tasks vw
+                                      JOIN sys.dm_exec_sessions vs ON vs.session_id = vw.session_id
+                                      WHERE vw.blocking_session_id = wt.blocking_session_id
+                                      ORDER BY vw.wait_duration_ms DESC
+                                      FOR JSON PATH))
                            FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
                        )
                 FROM sys.dm_os_waiting_tasks wt
@@ -246,9 +272,37 @@ BEGIN
                         ON dt.transaction_id = st.transaction_id
                     WHERE st.session_id = wt.blocking_session_id
                 ) lu
+                OUTER APPLY
+                (
+                    SELECT TOP (1) t.text
+                    FROM sys.dm_exec_connections cn
+                    CROSS APPLY sys.dm_exec_sql_text(cn.most_recent_sql_handle) t
+                    WHERE cn.session_id = wt.blocking_session_id
+                ) sq
                 WHERE wt.blocking_session_id IS NOT NULL
                   AND wt.blocking_session_id <> 0
                 ORDER BY wt.wait_duration_ms DESC, wt.blocking_session_id ASC;
+
+                -- Everyone held up, also behind other waiting sessions. For the person who decides:
+                -- the victim_count guard goes on counting only those directly behind the blocker.
+                IF @context IS NOT NULL
+                BEGIN
+                    DECLARE @waits TABLE (session_id INT NOT NULL, blocker INT NOT NULL);
+                    DECLARE @held TABLE (session_id INT NOT NULL PRIMARY KEY);
+                    DECLARE @head INT = CONVERT(INT, JSON_VALUE(@context, N'$.blocker_spid')), @held_up INT;
+                    DELETE FROM @waits;
+                    DELETE FROM @held;
+                    INSERT INTO @waits (session_id, blocker)
+                    SELECT DISTINCT session_id, blocking_session_id FROM sys.dm_os_waiting_tasks
+                    WHERE session_id IS NOT NULL AND blocking_session_id <> 0 AND blocking_session_id <> session_id;
+                    INSERT INTO @held (session_id) SELECT DISTINCT session_id FROM @waits WHERE blocker = @head;
+                    WHILE @@ROWCOUNT > 0
+                        INSERT INTO @held (session_id)
+                        SELECT DISTINCT w.session_id FROM @waits w JOIN @held h ON h.session_id = w.blocker
+                        WHERE w.session_id <> @head AND NOT EXISTS (SELECT 1 FROM @held x WHERE x.session_id = w.session_id);
+                    SET @held_up = (SELECT COUNT(*) FROM @held);
+                    IF @held_up > 0 SET @context = JSON_MODIFY(@context, N'$.sessions_held_up', @held_up);
+                END;
             END
 
             -- ---- E2: worst cached plan -> clear_single_plan -------------------
@@ -292,6 +346,8 @@ BEGIN
                               JOIN ' + QUOTENAME(@j1_db) + N'.sys.objects o
                                 ON o.object_id = s.object_id AND o.type = ''U'' AND o.is_ms_shipped = 0
                               CROSS APPLY ' + QUOTENAME(@j1_db) + N'.sys.dm_db_stats_properties(s.object_id, s.stats_id) sp
+                              WHERE NOT EXISTS (SELECT 1 FROM #taken r WHERE r.target_ref = CONCAT(@db, N''.'',
+                                  OBJECT_SCHEMA_NAME(s.object_id, DB_ID(@db)), N''.'', o.name) COLLATE Latin1_General_BIN2)
                               ORDER BY sp.modification_counter DESC, s.object_id ASC, s.stats_id ASC;';
                         EXEC sys.sp_executesql @j1_sql,
                             N'@db sysname, @sch sysname OUTPUT, @obj sysname OUTPUT',
@@ -346,6 +402,8 @@ BEGIN
                               JOIN ' + QUOTENAME(@j2_db) + N'.sys.indexes i
                                 ON i.object_id = ps.object_id AND i.index_id = ps.index_id
                               WHERE ps.page_count > 1000 AND ps.index_id > 0 AND i.name IS NOT NULL
+                                AND NOT EXISTS (SELECT 1 FROM #taken r WHERE r.target_ref = CONCAT(@db, N''.'',
+                                    OBJECT_SCHEMA_NAME(ps.object_id, DB_ID(@db)), N''.'', OBJECT_NAME(ps.object_id, DB_ID(@db)), N''.'', i.name) COLLATE Latin1_General_BIN2)
                               ORDER BY ps.avg_fragmentation_in_percent DESC, ps.object_id ASC, ps.index_id ASC;';
                         EXEC sys.sp_executesql @j2_sql,
                             N'@db sysname, @sch sysname OUTPUT, @obj sysname OUTPUT, @idx sysname OUTPUT',
@@ -429,14 +487,15 @@ BEGIN
                       WHERE ra.sql_instance = @sql_instance
                         AND ra.action_code = @action_code
                         AND ra.trigger_ref = CONCAT(N'chk:', @canon_ref, N':', d.name)
-                        AND ra.started_utc > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
+                        AND ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
                         AND ( ra.outcome IN (N'success', N'failed')
-                              OR ( ra.outcome = N'deferred'
+                              OR ( ra.outcome = N'deferred' AND ra.started_utc >= @windows_changed_utc
                                    AND ( @window_open = 0
                                          OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(
                                                         DATEADD(MINUTE, @utc_to_local_min, ra.started_utc), NULL, N'instance') w
                                                     WHERE w.is_open = 1) ) ) )
                   )
+                  AND NOT EXISTS (SELECT 1 FROM #taken r WHERE r.target_ref = d.name COLLATE Latin1_General_BIN2)
                 ORDER BY ISNULL(bk.last_backup, '1900-01-01') ASC, d.database_id ASC;
             END
 
@@ -482,15 +541,16 @@ BEGIN
                       WHERE ra.sql_instance = @sql_instance
                         AND ra.action_code = @action_code
                         AND ra.trigger_ref = CONCAT(N'chk:', @canon_ref, N':', d.name)
-                        AND ( ra.outcome = N'failed' AND ra.started_utc > DATEADD(HOUR, -20, SYSUTCDATETIME())
-                              OR ra.started_utc > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
+                        AND ( ra.outcome = N'failed' AND ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(HOUR, -20, SYSUTCDATETIME())
+                              OR ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
                                  AND ( ra.outcome = N'success'
-                                       OR ra.outcome = N'deferred'
+                                       OR ra.outcome = N'deferred' AND ra.started_utc >= @windows_changed_utc
                                           AND ( @window_open = 0
                                                 OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(
                                                                DATEADD(MINUTE, @utc_to_local_min, ra.started_utc), NULL, N'instance') w
                                                            WHERE w.is_open = 1) ) ) )
                   )
+                  AND NOT EXISTS (SELECT 1 FROM #taken r WHERE r.target_ref = d.name COLLATE Latin1_General_BIN2)
                 ORDER BY g.last_good ASC, d.database_id ASC;
             END
 
@@ -506,7 +566,8 @@ BEGIN
                     -- injection-safe) so FILEPROPERTY / sys.database_files resolve against @d1_db.
                     -- Anchor database_name on the target DB regardless; file/new_size stay NULL if
                     -- the DB is unreachable -> DB-only context, worker fail-safes.
-                    DECLARE @d1_file SYSNAME = NULL, @d1_new_mb INT = NULL;
+                    DECLARE @d1_file SYSNAME = NULL, @d1_new_mb INT = NULL,
+                            @d1_cur_mb INT = NULL, @d1_used_mb INT = NULL, @d1_free_mb BIGINT = NULL;
                     DECLARE @d1_db SYSNAME = @base_object_name;
                     -- Only probe if the target DB currently EXISTS and is ONLINE (see J1 note) — a
                     -- db-qualified sp_executesql against a missing/offline DB would raise.
@@ -515,22 +576,31 @@ BEGIN
                     BEGIN
                         DECLARE @d1_sql NVARCHAR (MAX) =
                             N'SELECT TOP (1) @fn = df.name,
-                                              @mb = CONVERT(INT, CEILING((df.size / 128.0) * 1.25))
+                                              @mb = CONVERT(INT, CEILING((df.size / 128.0) * 1.25)),
+                                              @cur = CONVERT(INT, df.size / 128),
+                                              @used = CONVERT(INT, FILEPROPERTY(df.name, ''SpaceUsed'') / 128),
+                                              @free = CONVERT(BIGINT, vs.available_bytes / 1048576)
                               FROM sys.database_files df
+                              OUTER APPLY sys.dm_os_volume_stats(DB_ID(), df.file_id) vs
                               WHERE df.type IN (0, 1)
+                                AND NOT EXISTS (SELECT 1 FROM #taken r WHERE r.target_ref = CONCAT(DB_NAME(), N''.'', df.name) COLLATE Latin1_General_BIN2)
                               ORDER BY (CONVERT(FLOAT, FILEPROPERTY(df.name, ''SpaceUsed''))
                                         / NULLIF(df.size, 0)) DESC, df.file_id ASC;';
                         DECLARE @d1_exec NVARCHAR (300) = QUOTENAME(@d1_db) + N'.sys.sp_executesql';
                         EXEC @d1_exec @d1_sql,
-                            N'@fn sysname OUTPUT, @mb int OUTPUT',
-                            @fn = @d1_file OUTPUT, @mb = @d1_new_mb OUTPUT;
+                            N'@fn sysname OUTPUT, @mb int OUTPUT, @cur int OUTPUT, @used int OUTPUT, @free bigint OUTPUT',
+                            @fn = @d1_file OUTPUT, @mb = @d1_new_mb OUTPUT, @cur = @d1_cur_mb OUTPUT,
+                            @used = @d1_used_mb OUTPUT, @free = @d1_free_mb OUTPUT;
                     END;
 
                     SELECT @context =
                        (
                            SELECT database_name = @d1_db,
                                   file_name     = @d1_file,
-                                  new_size_mb   = @d1_new_mb
+                                  new_size_mb   = @d1_new_mb,
+                                  current_size_mb = @d1_cur_mb,
+                                  used_mb       = @d1_used_mb,
+                                  disk_free_mb  = @d1_free_mb
                            FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
                        );
                 END
@@ -542,10 +612,14 @@ BEGIN
                                SELECT database_name = DB_NAME(),
                                       file_name     = df.name,
                                       -- grow by 25% (rounded up to whole MB), grow-only.
-                                      new_size_mb   = CONVERT(INT, CEILING((df.size / 128.0) * 1.25))
+                                      new_size_mb   = CONVERT(INT, CEILING((df.size / 128.0) * 1.25)),
+                                      current_size_mb = CONVERT(INT, df.size / 128),
+                                      used_mb       = CONVERT(INT, FILEPROPERTY(df.name, 'SpaceUsed') / 128),
+                                      disk_free_mb  = CONVERT(BIGINT, vs.available_bytes / 1048576)
                                FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
                            )
                     FROM sys.database_files df
+                    OUTER APPLY sys.dm_os_volume_stats(DB_ID(), df.file_id) vs
                     WHERE df.type IN (0, 1)   -- ROWS / LOG
                     ORDER BY (CONVERT(FLOAT, FILEPROPERTY(df.name, 'SpaceUsed'))
                               / NULLIF(df.size, 0)) DESC, df.file_id ASC;
@@ -586,8 +660,9 @@ BEGIN
             ELSE IF @action_code = N'fix_config_drift'
             BEGIN
                 DECLARE @plan NVARCHAR (MAX) = NULL;
-                EXEC adba.usp_fix_config_drift @plan_only = 1, @before = @plan OUTPUT;
-                IF @plan <> N'[]' SET @context = N'{}';
+                EXEC adba.usp_fix_config_drift @plan_only = 1, @settings = @plan OUTPUT;
+                -- Shown to the person who decides, and the limit of what an approval may change.
+                IF @plan IS NOT NULL SET @context = (SELECT settings = JSON_QUERY(@plan) FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
             END
             ELSE IF @action_code = N'remove_crash_dumps'
             BEGIN
@@ -603,6 +678,12 @@ BEGIN
             BEGIN
                 SET @context = N'{}';
             END;
+
+            -- Every table, index or file here was refused: there is nothing left to propose.
+            IF @is_expanded = 1 AND EXISTS (SELECT 1 FROM #taken)
+               AND @action_code IN (N'update_statistics', N'index_rebuild', N'grow_file')
+               AND COALESCE(JSON_VALUE(@context, N'$.object_name'), JSON_VALUE(@context, N'$.file_name')) IS NULL
+                SET @context = NULL;
 
             -- Refine the trigger_ref so idempotency is per-OBJECT, not just per-check:
             -- two different stale tables (J1) get distinct trigger_refs and dispatch
@@ -650,10 +731,10 @@ BEGIN
                 WHERE ra.sql_instance = @sql_instance
                   AND ra.action_code = @action_code
                   AND ra.trigger_ref = @trigger_ref
-                  AND ra.started_utc > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
+                  AND ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
                   -- a deferral made while no window was open stops counting once one opens
                   AND ( ra.outcome = N'success'
-                        OR ( ra.outcome = N'deferred'
+                        OR ( ra.outcome = N'deferred' AND ra.started_utc >= @windows_changed_utc
                              AND ( @window_open = 0
                                    OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(
                                                   DATEADD(MINUTE, @utc_to_local_min, ra.started_utc), NULL, N'instance') w
@@ -673,6 +754,27 @@ BEGIN
                   AND ra.trigger_ref = @trigger_ref
                   AND ra.approval_id IS NOT NULL
                   AND inc.status = N'open'
+            )
+                SET @skip = 1;
+            ELSE IF EXISTS
+            (
+                -- a person said no to this change; asking again every few minutes helps nobody.
+                -- The same change means the same target: another blocking session is a new question.
+                SELECT 1
+                FROM adba.change_request cr
+                WHERE cr.sql_instance = @sql_instance
+                  AND cr.action_code = @action_code
+                  AND cr.trigger_ref = @trigger_ref
+                  AND cr.closed_outcome IN (N'rejected', N'cancelled')
+                  AND cr.closed_by <> N'system'
+                  AND cr.closed_utc > DATEADD(DAY, -@refused_pause_days, SYSUTCDATETIME())
+                  AND NOT EXISTS (SELECT k.name, JSON_VALUE(cr.params, k.name)
+                                  FROM (VALUES (N'$.schema_name'), (N'$.object_name'), (N'$.index_name'), (N'$.file_name'), (N'$.job_name'),
+                                               (N'$.plan_handle'), (N'$.blocker_spid'), (N'$.blocker_login_time')) k (name)
+                                  EXCEPT
+                                  SELECT k.name, JSON_VALUE(@context, k.name)
+                                  FROM (VALUES (N'$.schema_name'), (N'$.object_name'), (N'$.index_name'), (N'$.file_name'), (N'$.job_name'),
+                                               (N'$.plan_handle'), (N'$.blocker_spid'), (N'$.blocker_login_time')) k (name))
             )
                 SET @skip = 1;
 

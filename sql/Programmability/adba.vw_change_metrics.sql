@@ -8,11 +8,7 @@
 --     whose outcome = 'failed' (adba.remediation_audit via change_request.implementation_audit_id).
 --   * lead time: average requested_utc -> closed_utc, in minutes (NULL until any close).
 --
--- v1 NOTE: adba.change_request has zero writers until CM-3b (v1.1) lands, so this view
--- correctly reports zero rows/NULL metrics on a fresh v1 install — it is wired now so CM-3b
--- needs no further reporting-surface work, and CM-7a's acceptance criterion (a view that
--- returns correct counts against seeded fixture data) can be tSQLt-proven today by faking
--- change_request directly.
+-- Every change counts, automatic or approved, on every server.
 -- =============================================================================
 CREATE VIEW [adba].[vw_change_metrics]
 AS

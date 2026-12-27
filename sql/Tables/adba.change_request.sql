@@ -1,23 +1,20 @@
--- adba.change_request — the RFC (ADR-013 §4, CHANGE_MANAGEMENT.md §4, D9c, CM-3a).
+-- adba.change_request — the RFC (ADR-013 §4, CHANGE_MANAGEMENT.md §4): one row for every change
+-- aDBA makes or proposes, whoever or whatever asked for it. It is what the app's Changes page lists.
 --
--- Extends — does NOT replace — adba.incident/adba.approval. One row per change, at every
--- tier, in any managed posture. Landed DARK in v1 (CM-3a): the table, its CHECK-enforced
--- state machine, and every column are shipped now (cheap under the DACPAC/append-only
--- discipline — D-10) but NO code path writes a row yet. The lifecycle engine that mints,
--- advances, schedules and closes these rows is CM-3b (v1.1).
+-- It extends adba.incident / adba.approval and does not replace them: the approval stays the
+-- decision of record, and adba.remediation_audit stays the record of what ran.
 --
--- v1 CONSUMPTION: none. adba.usp_remediation_dispatch computes resolved_impact/change_class
--- and stamps them onto adba.remediation_audit for every dispatch (CM-2, audit-only); it does
--- NOT open a change_request row. `adba.vw_change_metrics` (CM-7a) reads this table and will
--- correctly report zero volume until CM-3b starts writing it.
+-- WRITERS
+--   adba.usp_change_open              opens a row, for the dispatcher and for a person's own request
+--   adba.usp_approval_decide          approved -> scheduled, denied -> rejected
+--   adba.usp_remediation_worker       scheduled -> implementing -> implemented | failed; closes a
+--                                     change whose approval expired or whose window never came
+--   adba.usp_change_cancel            scheduled -> cancelled, by a person
+-- A fix that is only deferred until its window opens has no row yet: it opens one when it is queued.
 --
--- STATE MACHINE (CHANGE_MANAGEMENT.md §4.1): draft -> validating -> validated |
--- validation_waived -> awaiting_approval -> approved -> scheduled -> implementing ->
--- implemented -> verified -> closed, with exits rejected | failed | rolled_back | cancelled.
--- Shortcut paths (CM-3b, documented here for the schema's sake): STANDARD (SAFE_AUTO,
--- managed posture) is born directly in 'implementing'; EMERGENCY (kill_blocker,
--- repair_corruption) is born retrospectively in 'implemented'; unmanaged targets never get
--- a row at all in v1.
+-- STATES IN USE: awaiting_approval, scheduled, implementing, then one of implemented, failed,
+-- rejected, cancelled with closed_utc and closed_outcome set. The other states accepted by the
+-- CHECK belong to the parts of the design that are not built (validation, post-change review).
 --
 -- application_id / incident_id / approval_id / implementation_audit_id / scheduled_window_id
 -- are LOGICAL references (no enforced FK — house rule so tSQLt.FakeTable keeps working on
@@ -61,6 +58,14 @@ CREATE TABLE [adba].[change_request]
     [closed_utc]            DATETIME2 (3)   NULL,
     [closed_outcome]        NVARCHAR (16)   NULL,               -- implemented|rejected|cancelled|failed|rolled_back
     [modified_utc]          DATETIME2 (3)   NOT NULL CONSTRAINT [DF_adba_change_request_modified_utc] DEFAULT (SYSUTCDATETIME()),
+    -- What was seen when the change was proposed (JSON), to help a person decide: for a blocking
+    -- session who it is, what it last ran and whom it blocks. Shown in the app, never executed.
+    [context]               NVARCHAR (MAX)  NULL,
+    -- people: who asked and why, who ended it and why. 'system' when aDBA did.
+    [requested_by]          SYSNAME         NULL,
+    [request_reason]        NVARCHAR (1000) NULL,
+    [closed_by]             SYSNAME         NULL,
+    [closed_note]           NVARCHAR (1000) NULL,
     CONSTRAINT [PK_adba_change_request] PRIMARY KEY CLUSTERED ([change_id] ASC),
     -- explicit-OR normalized form so a re-publish is a true no-op delta (DacFx churn lesson).
     CONSTRAINT [CK_adba_change_request_state] CHECK (
@@ -97,4 +102,14 @@ GO
 CREATE NONCLUSTERED INDEX [IX_adba_change_request_external]
     ON [adba].[change_request] ([external_system] ASC, [external_ref] ASC)
     WHERE [external_ref] IS NOT NULL;
+GO
+
+CREATE NONCLUSTERED INDEX [IX_adba_change_request_approval]
+    ON [adba].[change_request] ([approval_id] ASC);
+GO
+
+-- The refused-request pause in adba.usp_process_remediations looks a target up here.
+CREATE NONCLUSTERED INDEX [IX_adba_change_request_trigger]
+    ON [adba].[change_request] ([sql_instance] ASC, [action_code] ASC, [trigger_ref] ASC, [closed_utc] DESC)
+    INCLUDE ([closed_outcome], [closed_by]);
 GO
