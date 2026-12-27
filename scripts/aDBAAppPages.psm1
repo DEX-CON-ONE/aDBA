@@ -42,6 +42,9 @@ $script:Raise = [ordered]@{
     index_rebuild = @('schema_name', 'object_name', 'index_name'); grow_file = @('file_name', 'new_size_mb')
 }
 
+# Of those, the ones that wait for a maintenance window unless the person asking says otherwise.
+$script:Windowed = @('run_backup', 'run_checkdb', 'update_statistics', 'index_rebuild')
+
 $script:GuardText = @{
     app_allowlist = 'Its program is not on your list of programs aDBA may disconnect.'
     small_rollback = 'It has unfinished work that could take a while to undo.'
@@ -133,7 +136,7 @@ function ConvertTo-aDBAAppHealthPage {
         NavHtml = Get-aDBAAppNavHtml -App $App -Active 'Health'; ExtraCss = Get-aDBAPortalCss; MessageHtml = Get-MessageHtml $App
         CanAccept = ($App.IsAdmin -and $App.CanChange)
     }
-    return ConvertTo-HealthReportHtml -Data $Health.Report -History $Health.History -Changes $Health.Changes -Protection $Health.Protection `
+    return ConvertTo-HealthReportHtml -Data $Health.Report -History $Health.History -Changes $Health.Changes -Protection $Health.Protection -FailedJobs $Health.FailedJobs `
         -SqlInstance ([string]$Health.Report.Tables[0].Rows[0]['sql_instance']) -Brand @{ ProductName = 'aDBA'; QuickStartUrl = '' } -ApprovalsUrl '/changes' -App $frame
 }
 
@@ -171,9 +174,12 @@ function Get-GuardListHtml {
     return '<p><b>Why aDBA is asking:</b></p><ul style="margin:4px 0">' + ($items -join '') + '</ul>'
 }
 
+# Decided one at a time: the first runs nothing, and the second ends someone's work.
+$script:OneByOne = @('repair_corruption', 'kill_blocker')
+
 function Get-PendingCardHtml {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'App', Justification = 'Used inside the script block.')]
-    param($Row, [hashtable]$App)
+    param($Row, [hashtable]$App, [switch]$Pick)
     $code = [string]$Row['action_code']
     $id = [long]$Row['approval_id']
     $sev = Get-Cell $Row 'incident_severity'
@@ -181,7 +187,8 @@ function Get-PendingCardHtml {
     $by = Get-Cell $Row 'requested_by'
     $h = [System.Text.StringBuilder]::new()
     $add = { param($t) [void]$h.Append($t) }
-    & $add ('<article class="finding"><div>' + (Get-ReportSeverityHtml -Severity ([string]$sev)) + '<span class="muted">Waiting ' + (Format-ReportAge -Minutes $Row['waiting_minutes']) + '</span></div>')
+    & $add ('<article class="finding"><div>' + (Get-ReportSeverityHtml -Severity ([string]$sev)) + '<span class="muted">Waiting ' + (Format-ReportAge -Minutes $Row['waiting_minutes']) + '</span>' +
+        $(if ($Pick -and $code -notin $script:OneByOne) { '<label class="pick"><input type="checkbox" form="many" name="pick:' + $id + '" value="1">Select<span class="vh"> ' + (ConvertTo-Text (Get-ReportActionTitle -ActionCode $code)) + ' ' + $target + '</span></label>' }) + '</div>')
     & $add ('<h3>' + (Get-ChangeLinkHtml $Row) + $(if ($target) { ', ' + $target }) + '</h3><p>' + (ConvertTo-Text (Get-ReportActionText -ActionCode $code)) + '</p>')
     if ($by -and $by -ne 'system') { & $add ('<p><b>Asked for by ' + (Get-PersonText $by) + ':</b> ' + (ConvertTo-Text (Get-Cell $Row 'request_reason')) + '</p>') }
     & $add (Get-GuardListHtml (Get-Cell $Row 'guard_results'))
@@ -199,11 +206,18 @@ function Get-PendingCardHtml {
     return $h.ToString()
 }
 
+function Get-StateText {
+    param([string]$State, [object]$Note)
+    if ($State -eq 'cancelled') { return Get-ReportCancelWord -Note $Note }
+    if ($script:States.ContainsKey($State)) { return $script:States[$State] }
+    return $State
+}
+
 function Get-WaitText {
     param($Row)
     if ("$($Row['must_wait'])" -notin 'True', '1') { return 'Runs within a few minutes' }
     $next = Get-Cell $Row 'next_window_utc'
-    if ($null -eq $next) { return 'Needs a maintenance window, and none is scheduled. <a href="/settings#windows">Add one</a>' }
+    if ($null -eq $next) { return 'Has to wait: a blackout covers this time, or no maintenance window is due. <a href="/settings#windows">See the windows</a>' }
     return 'Waits for the maintenance window, which opens ' + (Get-PortalUtcText -Value $next)
 }
 
@@ -223,7 +237,12 @@ function ConvertTo-aDBAAppChangesPage {
 
     & $add ('<h2>Waiting for a decision (' + $Pending.Rows.Count + ')</h2>')
     if ($Pending.Rows.Count -eq 0) { & $add '<div class="panel"><p class="empty">Nothing is waiting for a decision.</p></div>' }
-    foreach ($r in $Pending.Rows) { & $add (Get-PendingCardHtml -Row $r -App $App) }
+    $several = @($Pending.Rows | Where-Object { [string]$_['action_code'] -notin $script:OneByOne }).Count -gt 1
+    foreach ($r in $Pending.Rows) { & $add (Get-PendingCardHtml -Row $r -App $App -Pick:$several) }
+    if ($several) {
+        & $add ('<form method="post" action="/approvals/many" id="many" class="panel forms"><input type="hidden" name="nonce" value="' + (ConvertTo-Text $App.Nonce) + '"><span>With the selected requests:</span>' +
+            '<button type="submit" name="decision" value="approve" class="approve">Approve selected</button><button type="submit" name="decision" value="deny" class="deny">Deny selected</button></form>')
+    }
 
     $next = $Changes.Scheduled.Rows.Count + $Changes.Planned.Rows.Count
     & $add ('<h2>Coming up (' + $next + ')</h2><div class="panel">')
@@ -251,7 +270,7 @@ function ConvertTo-aDBAAppChangesPage {
         & $add '<table><thead><tr><th>Change</th><th>On</th><th>Result</th><th>Decided by</th><th>Finished (UTC)</th></tr></thead><tbody>'
         foreach ($r in $Changes.Closed.Rows) {
             $state = [string]$r['state']; $note = Get-Cell $r 'closed_note'
-            $word = $state; if ($script:States.ContainsKey($state)) { $word = $script:States[$state] }
+            $word = Get-StateText -State $state -Note $note; $note = [string]$note -replace '^(Not needed|Withdrawn): ', ''
             $who = Get-Cell $r 'approver'
             if (-not $who) { $who = Get-Cell $r 'closed_by' }
             & $add ('<tr><td>' + (Get-ChangeLinkHtml $r) + '</td><td>' + (Get-TargetText $r) + '</td><td><b>' + (ConvertTo-Text $word) + '</b>' + $(if ($note) { '<br><span class="muted">' + (ConvertTo-Text $note) + '</span>' }) +
@@ -270,6 +289,14 @@ function Get-SnapshotHtml {
     if ($null -eq $Value -or $Value -is [System.DBNull] -or -not [string]$Value) { return '' }
     $text = [string]$Value
     if ($text.Length -gt 4000) { $text = $text.Substring(0, 4000) + ' ...' }
+    $parsed = $null
+    if ($text -match '^\s*[\[{]') { try { $parsed = $text | ConvertFrom-Json -ErrorAction Stop } catch { $parsed = $null } }
+    if ($parsed -is [System.Management.Automation.PSCustomObject] -and $text -notmatch '^\s*\[') {
+        $facts = Get-PortalFactsHtml -Json $text
+        return $(if ($facts) { '<p class="muted">' + $Label + '</p>' + $facts })
+    }
+    $rows = @($parsed | ForEach-Object { $_ })
+    if ($rows.Count -gt 0 -and @($rows | Where-Object { $_ -isnot [System.Management.Automation.PSCustomObject] }).Count -eq 0) { return '<p class="muted">' + $Label + '</p>' + (Get-PortalRowsHtml -Row $rows) }
     return '<p class="muted">' + $Label + '</p><pre>' + (ConvertTo-Text $text) + '</pre>'
 }
 
@@ -282,7 +309,7 @@ function ConvertTo-aDBAAppChangePage {
     $h = [System.Text.StringBuilder]::new()
     $add = { param($t) [void]$h.Append($t) }
     $state = [string]$c['state']
-    $word = $state; if ($script:States.ContainsKey($state)) { $word = $script:States[$state] }
+    $word = Get-StateText -State $state -Note (Get-Cell $c 'closed_note')
     $target = Get-TargetText $c
     & $add ('<p class="back"><a href="/changes">&larr; All changes</a></p><h1>' + (ConvertTo-Text (Get-ReportActionTitle -ActionCode $c['action_code'])) + $(if ($target) { ', ' + $target }) + '</h1>')
     & $add ('<p class="lede"><b>' + (ConvertTo-Text $word) + '</b>, change number ' + [long]$c['change_id'] + '</p>')
@@ -320,7 +347,8 @@ function ConvertTo-aDBAAppChangePage {
         $ended = Get-Cell $t 'completed_utc'
         if ($null -eq $ended) { continue }     # asked or queued: already said above
         $detail = Get-Cell $t 'error_text'
-        if ([string]$t['outcome'] -eq 'success') {
+        if ([string]$t['outcome'] -eq 'success' -and (Get-ReportCancelWord -Note (Get-Cell $c 'closed_note')) -eq 'Not needed') { $what = 'Not needed, so nothing was done' }
+        elseif ([string]$t['outcome'] -eq 'success') {
             $took = ([datetime]$ended - [datetime]$t['started_utc']).TotalSeconds
             $what = 'Done in ' + $(if ($took -lt 60) { $took.ToString('0.#', $script:Invariant) + ' seconds' } else { Format-ReportAge -Minutes ($took / 60) })
         }
@@ -363,6 +391,7 @@ function ConvertTo-aDBAAppRequestPage {
     }
     $body = '<p class="back"><a href="/changes/new">&larr; Another change</a></p><h1>' + (ConvertTo-Text (Get-ReportActionTitle -ActionCode $ActionCode)) + '</h1><p class="lede">' + (ConvertTo-Text (Get-ReportActionText -ActionCode $ActionCode)) + '</p><div class="panel" style="margin-top:18px">' +
         (Get-FormHtml -App $App -Action '/changes/new' -Body ((Get-HiddenHtml 'action' $ActionCode) + $fields +
+            $(if ($ActionCode -in $script:Windowed) { '<fieldset><legend class="f">When should it run?</legend><label><input type="radio" name="run_now" value="0"' + $(if ($Form['run_now'] -ne '1') { ' checked' }) + '>In the next maintenance window</label><label><input type="radio" name="run_now" value="1"' + $(if ($Form['run_now'] -eq '1') { ' checked' }) + '>As soon as it is approved, even while people are working</label></fieldset>' }) +
             '<label class="f" for="reason">Why is it needed?</label><textarea id="reason" name="reason" maxlength="1000" required>' + (ConvertTo-Text $Form['reason']) + '</textarea>' +
             '<div class="forms"><button type="submit" class="confirm">Send the request</button><a class="button" href="/changes">Cancel</a></div>')) + '</div>'
     return Get-AppPage -App $App -Active 'Changes' -Title 'Request a change' -Body $body
@@ -371,7 +400,7 @@ function ConvertTo-aDBAAppRequestPage {
 # --- Activity -----------------------------------------------------------------------------
 
 $script:Results = @{
-    success = 'Done'; failed = 'Failed'; queued = 'Queued'; asked = 'Asked for a decision'; cancelled = 'Cancelled'; deferred = 'Planned for the next maintenance window'
+    success = 'Done'; failed = 'Failed'; queued = 'Queued'; asked = 'Asked for a decision'; cancelled = 'Cancelled'; not_needed = 'Not needed'; deferred = 'Planned for the next maintenance window'
     approved = 'Approved'; denied = 'Denied'
 }
 $script:Kinds = @{

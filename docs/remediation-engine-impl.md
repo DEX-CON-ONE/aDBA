@@ -33,7 +33,9 @@ actionable approval notification). No CLR, TRUSTWORTHY OFF. Everything is idempo
 | Procedure | `adba.usp_guard_evaluate` | Runs an action's `guard_set`; returns `@all_passed` + `@results_json` audit. Any guard that fails or cannot be evaluated routes the action to APPROVAL (**fail-safe**). |
 | Procedure | `adba.usp_remediation_dispatch` | The decision point (below). Resolves tier → window → guards; enqueues or opens approval; audits. Never executes inline. |
 | Procedure | `adba.usp_change_open` | Turns a dispatch or a person's request into a change: queues it, or opens the incident and approval. |
-| Procedure | `adba.usp_change_raise` / `adba.usp_change_cancel` | A person asks for a change (it always needs approval), or cancels one that has not started. |
+| Procedure | `adba.usp_change_raise` / `adba.usp_change_cancel` | A person asks for a change (it always needs approval), or cancels one that has not started. `@run_now = 1` lifts the wait for a maintenance window, never a blackout. |
+| Procedure | `adba.usp_change_withdraw` | After the mode or a fix is changed: closes aDBA's own waiting requests that the new setting settles. |
+| Procedure | `adba.usp_recheck_fixed` | Makes a check due again as soon as a fix for it has finished. |
 | Procedure | `adba.usp_remediation_worker` | The async queue consumer (below): claim → resolve template → guarded exec (try/catch) → before/after + outcome audit → close queue item. |
 | Seed | `Scripts/PostDeploy/Seed.RemediationEngine.sql` | Idempotent MERGE seeding the actions, their guards and one default window. |
 

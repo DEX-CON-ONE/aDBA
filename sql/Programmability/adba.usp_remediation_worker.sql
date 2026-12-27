@@ -227,7 +227,10 @@ BEGIN
 
         BEGIN TRY
             IF @template IS NULL OR @enabled = 0
+            BEGIN
+                SET XACT_ABORT OFF;   -- so that a caller's transaction survives the refusal; the CATCH restores it
                 THROW 50000, 'action_code missing/disabled in catalog at execution time', 1;
+            END;
 
             -- Before snapshot hook. Seed a baseline linkage record; a REVERSIBLE action's
             -- template OVERWRITES @before_snapshot (OUTPUT) with the captured undo (e.g. the

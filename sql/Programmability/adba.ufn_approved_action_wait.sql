@@ -15,7 +15,8 @@
 --
 -- One row out:
 --   must_wait      1 when the action needs a window and no window is open at @at_local.
---   next_open_utc  when the next window opens; NULL when nothing waits or none is scheduled.
+--   next_open_utc  when the next window opens; NULL when nothing waits, when none will open,
+--                  or when only a blackout holds up something that need not wait for a window.
 --
 -- params.run_now is set only by adba.usp_change_raise, when the person asking chose not to wait. It
 -- was shown to whoever approved it. It lifts the wait for a window, never a blackout.
@@ -34,7 +35,7 @@ AS
 RETURN
 (
     SELECT must_wait     = CONVERT(BIT, CASE WHEN need.requires_window = 1 AND wr.is_open = 0 AND NOT (need.run_now = 1 AND wr.blackout_window_id IS NULL) THEN 1 ELSE 0 END),
-           next_open_utc = CASE WHEN need.requires_window = 1 AND wr.is_open = 0 AND NOT (need.run_now = 1 AND wr.blackout_window_id IS NULL) THEN wr.next_open_utc END
+           next_open_utc = CASE WHEN need.requires_window = 1 AND wr.is_open = 0 AND need.run_now = 0 THEN wr.next_open_utc END
     FROM (SELECT doc = CASE WHEN ISJSON(@action_exec) = 1 THEN @action_exec ELSE N'{}' END) j
     CROSS APPLY
     (

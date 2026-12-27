@@ -227,7 +227,8 @@ their local secret store. Without a key the app still works, and alerts link to 
   database. A session ends after 30 minutes idle or 8 hours, and restarting the app signs
   everyone out. Emailed links work without an account.
 - **Database rights:** give the app's login the roles `adba_reader`, `adba_approver` and
-  `adba_operator` in the aDBA database, `VIEW SERVER STATE`, and `SELECT` on `msdb.dbo.backupset`.
+  `adba_operator` in the aDBA database, `VIEW SERVER STATE`, and `SELECT` on `msdb.dbo.backupset`,
+  `msdb.dbo.sysjobs` and `msdb.dbo.sysjobhistory`.
   Leave out `adba_operator` to make the Settings page read-only for everyone.
 - **Other machines:** the app has no TLS. Put a reverse proxy with TLS in front, and set
   `approval.baseUrl` to the `https` address. Start the app with

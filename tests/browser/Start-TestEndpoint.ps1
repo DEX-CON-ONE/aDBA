@@ -61,6 +61,8 @@ USE msdb;
 DROP USER IF EXISTS [$login];
 CREATE USER [$login] FOR LOGIN [$login];
 GRANT SELECT ON dbo.backupset TO [$login];
+GRANT SELECT ON dbo.sysjobs TO [$login];
+GRANT SELECT ON dbo.sysjobhistory TO [$login];
 "@ | Out-Null
 
 # The child reads the password from the file, so it never appears on a command line.

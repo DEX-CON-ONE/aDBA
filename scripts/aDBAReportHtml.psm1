@@ -228,6 +228,11 @@ $script:Actions = @{
     update_statistics = @('Update statistics', 'Refreshes the information SQL Server uses to plan queries on one table.', 'There is nothing to undo: the data does not change.')
 }
 
+# What a person can ask aDBA to do about a finding, from the health page.
+$script:AskFor = @{
+    B1 = @('run_backup&amp;backup_type=full', 'Request a backup'); B2 = @('run_backup&amp;backup_type=log', 'Request a log backup'); C1 = @('run_checkdb', 'Request an integrity check')
+}
+
 function Get-ReportActionTitle {
     [CmdletBinding()]
     param([object]$ActionCode)
@@ -256,6 +261,14 @@ function Get-ReportTargetText {
     return ([string]$TriggerRef -replace '^(chk:[^:]*:?|manual:[^:]*:)', '')
 }
 
+function Get-ReportCancelWord {
+    <# aDBA closes a change as cancelled for reasons of its own too, and starts the note with which. #>
+    [CmdletBinding()]
+    param([object]$Note)
+    if ([string]$Note -match '^(Not needed|Withdrawn): ') { return $Matches[1] }
+    return 'Cancelled'
+}
+
 function Get-ReportChangeLine {
     <# One line on what aDBA did or plans about a finding, from a Get-aDBAHealthData change row. #>
     [CmdletBinding()]
@@ -274,7 +287,7 @@ function Get-ReportChangeLine {
         'implemented' { $word = 'Done' + $ago }
         'failed' { $word = 'Failed' + $ago; if ($note) { $after = '. ' + $note } }
         'rejected' { $word = 'Denied' + $ago; if ($by) { $after = ' by ' + (Get-ReportHtmlText -Value $by) } }
-        'cancelled' { $word = 'Cancelled' + $ago; if ($note) { $after = '. ' + $note } }
+        'cancelled' { $word = (Get-ReportCancelWord -Note $note) + $ago; $note = $note -replace '^(Not needed|Withdrawn): ', ''; if ($note) { $after = '. ' + $note } }
         default { $word = [string]$Row['state'] }
     }
     $what = Get-ReportHtmlText -Value (Get-ReportActionTitle -ActionCode $Row['action_code'])
@@ -498,9 +511,10 @@ function ConvertTo-HealthReportHtml {
         # Set when this server has stopped reporting: the page is then its last known state.
         [string]$StoppedNotice,
         [switch]$Central,
-        # From Get-aDBAHealthData: what aDBA did about each finding, and each database's backups.
+        # From Get-aDBAHealthData: what aDBA did about each finding, each database's backups, and the jobs that failed.
         [System.Data.DataTable]$Changes,
         [System.Data.DataTable]$Protection,
+        [System.Data.DataTable]$FailedJobs,
         # Set by the app: NavHtml, ExtraCss, MessageHtml, CanAccept.
         [hashtable]$App
     )
@@ -575,6 +589,11 @@ function ConvertTo-HealthReportHtml {
             if ($ref -eq 'B2' -and $Data.Tables.Count -lt 7 -and [double](Get-ReportField -Row $r -Name 'check_value') -ge 9999) { $reading = 'No log backup on record. This version also shows that when no database uses full recovery.' }
             $overdue = Get-ReportOverdueText -CanonRef $ref -Protection $Protection
             if ($overdue) { $reading = "Overdue: $overdue." }
+            if ($ref -eq 'G1' -and $FailedJobs -and $FailedJobs.Rows.Count -gt 0) {
+                $reading = 'Failed: ' + (@($FailedJobs.Rows | Select-Object -First 5 | ForEach-Object { [string]$_['name'] + ' (' + ([datetime]$_['failed_at']).ToString('d MMM HH:mm', [cultureinfo]::InvariantCulture) + ' server time)' }) -join ', ')
+                if ($FailedJobs.Rows.Count -gt 5) { $reading += " and $($FailedJobs.Rows.Count - 5) more" }
+                $reading += '.'
+            }
             if ($reading) { $reading = '<span class="val">' + (& $enc $reading) + '</span> ' }
             $age = ''
             $rowOk = Get-ReportField -Row $r -Name 'last_ok_utc'
@@ -587,14 +606,17 @@ function ConvertTo-HealthReportHtml {
             $next = ''
             if ($script:NextSteps.ContainsKey($ref)) { $next = '<p class="next"><b>Next step:</b> ' + (& $enc $script:NextSteps[$ref]) + '</p>' }
             # What aDBA did or plans about it. A check that runs per database only gets its own database's changes.
-            $lines = @(if ($Changes) {
+            $about = @(if ($Changes) {
                 foreach ($c in $Changes.Rows) {
                     $target = Get-ReportTargetText -TriggerRef $c['trigger_ref']
-                    if ([string]$c['canon_ref'] -eq $ref -and ($ref -notin 'D1', 'J1', 'J2' -or -not $target -or ([string]$r['check_name']).EndsWith($target.Split('.')[0]))) {
-                        Get-ReportChangeLine -Row $c -Now $now -LinkBase $(if ($App) { '/changes/view?id=' })
-                    }
+                    if ([string]$c['canon_ref'] -eq $ref -and ($ref -notin 'D1', 'J1', 'J2' -or -not $target -or ([string]$r['check_name']).EndsWith($target.Split('.')[0]))) { $c }
                 }
             })
+            $lines = @(foreach ($c in $about) { Get-ReportChangeLine -Row $c -Now $now -LinkBase $(if ($App) { '/changes/view?id=' }) })
+            $open = @($about | Where-Object { $null -eq (Get-ReportField -Row $_ -Name 'closed_utc') })
+            $fixed = @($about | Where-Object { [string]$_['state'] -eq 'implemented' -and [datetime]$_['closed_utc'] -gt [datetime]$r['last_evaluated_utc'] })
+            if ($fixed.Count -gt 0 -and $open.Count -eq 0) { $next = '<p class="next"><b>aDBA made a fix since this check last ran.</b> It is checking again; look back in a few minutes.</p>' }
+            elseif ($App -and $open.Count -eq 0 -and $script:AskFor.ContainsKey($ref)) { $next += '<p><a href="/changes/new?action=' + $script:AskFor[$ref][0] + '">' + $script:AskFor[$ref][1] + '</a></p>' }
             if ($lines.Count -gt 0) { $next += '<ul class="done">' + ($lines[0..([math]::Min(3, $lines.Count) - 1)] -join '') + '</ul>' }
             if ($App -and $App.CanAccept -and [string]$r['severity'] -ne 'Emergency' -and $null -ne (Get-ReportField -Row $r -Name 'check_id')) {
                 $next += '<p><a href="/risk?check=' + [long]$r['check_id'] + '">Accept this risk</a></p>'
@@ -768,4 +790,4 @@ function ConvertTo-FleetReportHtml {
 }
 
 Export-ModuleMember -Function ConvertTo-HealthReportHtml, Get-ReportHtmlText, Format-ReportTime, Format-ReportNumber, Get-ReportSeverityHtml, Get-ReportPageStart,
-    Get-ReportActionTitle, Get-ReportActionText, Get-ReportActionUndo, Get-ReportTargetText, ConvertTo-FleetReportHtml, Get-ReportScoreHistory, Get-ReportScore, Get-ReportCheckTitle, Get-ReportCheckReading, Format-ReportAge, Get-ReportField
+    Get-ReportActionTitle, Get-ReportActionText, Get-ReportActionUndo, Get-ReportTargetText, Get-ReportCancelWord, ConvertTo-FleetReportHtml, Get-ReportScoreHistory, Get-ReportScore, Get-ReportCheckTitle, Get-ReportCheckReading, Format-ReportAge, Get-ReportField

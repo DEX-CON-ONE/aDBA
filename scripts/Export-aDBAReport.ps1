@@ -160,7 +160,7 @@ try {
     $history = $(if ($health.History) { , $health.History } else { , [System.Data.DataTable]::new() })
 
     $html = ConvertTo-HealthReportHtml -Data $dataSet -History $history -SqlInstance $SqlInstance -Brand $BrandLinks `
-        -ApprovalsUrl $ApprovalsUrl -FleetUrl $FleetUrl -DisplayName $DisplayName -Changes $health.Changes -Protection $health.Protection
+        -ApprovalsUrl $ApprovalsUrl -FleetUrl $FleetUrl -DisplayName $DisplayName -Changes $health.Changes -Protection $health.Protection -FailedJobs $health.FailedJobs
 
     if (-not $OutputPath) {
         $safeInstance = ($SqlInstance -replace '[\\/:,]', '_')

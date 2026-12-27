@@ -68,7 +68,7 @@ BEGIN
          ORDER BY cr.change_id DESC);
     IF @plan_only = 0 AND @shown IS NOT NULL
         DELETE c FROM @change c
-        WHERE NOT EXISTS (SELECT 1 FROM OPENJSON(@shown) WITH ([database] SYSNAME, setting NVARCHAR (60), new_value NVARCHAR (60)) s
+        WHERE NOT EXISTS (SELECT 1 FROM OPENJSON(@shown) WITH ([database] NVARCHAR (128), setting NVARCHAR (60), new_value NVARCHAR (60)) s
                           WHERE s.setting = c.setting AND s.new_value = c.new_value AND ISNULL(s.[database], N'') = ISNULL(c.database_name, N''));
 
     SET @settings = (SELECT database_name AS [database], setting, old_value, new_value FROM @change ORDER BY id FOR JSON PATH);

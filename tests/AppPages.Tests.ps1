@@ -12,6 +12,7 @@ tests/browser.
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Import-Module (Join-Path $repoRoot 'scripts/aDBAReportHtml.psm1') -Force
+Import-Module (Join-Path $repoRoot 'scripts/aDBAApprovalPortal.psm1') -Force
 Import-Module (Join-Path $repoRoot 'scripts/aDBAAppPages.psm1') -Force
 Import-Module (Join-Path $repoRoot 'scripts/aDBAAppData.psm1') -Force
 $now = [datetime]'2026-01-14T12:00:00'
@@ -55,6 +56,32 @@ Describe 'A change' {
     It 'offers to cancel only what can still be cancelled' {
         ConvertTo-aDBAAppChangePage -App $app -Change (New-TestChange -CanCancel 1) -Timeline $timeline.Clone() | Should Match 'action="/changes/cancel"'
         ConvertTo-aDBAAppChangePage -App $app -Change (New-TestChange) -Timeline $timeline.Clone() | Should Not Match 'action="/changes/cancel"'
+    }
+}
+
+Describe 'What a change shows' {
+    It 'lists each setting with its value now and after' {
+        $html = Get-PortalFactsHtml -Json '{"settings":[{"database":"Sales","setting":"auto shrink","old_value":"on","new_value":"off"},{"setting":"max degree of parallelism","old_value":"0","new_value":"<8>"}]}'
+        $html | Should Match '<th>Database</th><th>Setting</th><th>Now</th><th>Will be</th>'
+        $html | Should Match '<td>Sales</td><td>auto shrink</td><td>on</td><td>off</td>'
+        $html | Should Match '<td>whole server</td><td>max degree of parallelism</td><td>0</td><td>&lt;8&gt;</td>'
+    }
+    It 'does not call skipped work done' {
+        $row = New-TestChange -State 'cancelled'
+        $row['closed_note'] = 'Not needed: aDBA took a full backup within the last hour.'
+        $t = New-TestTable @('started_utc', 'completed_utc', 'outcome', 'error_text', 'actor', 'before_snapshot', 'after_snapshot') @(
+            @{ started_utc = $now; completed_utc = $now.AddSeconds(1); outcome = 'success'; actor = 'worker'; before_snapshot = '[{"database":"Sales","setting":"auto close","value":"on"}]'; after_snapshot = '{"skipped":"x"}' })
+        $html = ConvertTo-aDBAAppChangePage -App $app -Change $row -Timeline $t
+        $html | Should Match '<b>Not needed</b>, change number 7'
+        $html | Should Not Match 'Done in'
+        $html | Should Match '<td>Sales</td><td>auto close</td><td>on</td>'
+    }
+    It 'shows a snapshot that is not JSON as it is' {
+        $t = New-TestTable @('started_utc', 'completed_utc', 'outcome', 'error_text', 'actor', 'before_snapshot', 'after_snapshot') @(
+            @{ started_utc = $now; completed_utc = $now; outcome = 'success'; actor = 'worker'; before_snapshot = '[not json'; after_snapshot = 'plain <text>' })
+        $html = ConvertTo-aDBAAppChangePage -App $app -Change (New-TestChange) -Timeline $t
+        $html | Should Match '<pre>\[not json</pre>'
+        $html | Should Match '<pre>plain &lt;text&gt;</pre>'
     }
 }
 

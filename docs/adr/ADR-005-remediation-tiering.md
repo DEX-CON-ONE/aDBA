@@ -54,7 +54,11 @@ Per action: instance, `action_code`, tier, trigger (check/finding id), before/af
 
 ## Update: the app (2026-12-27)
 - **The mode** is changed only through `adba.usp_set_remediation_mode`, which moves the allowlisted actions between tiers with it. `action_catalog.auto_allowed` marks that allowlist, and no setting, in the app or the scripts, makes any other action automatic.
-- **A person may request** a backup, CHECKDB, statistics update, index rebuild or file growth (`adba.usp_change_raise`). It always needs an approval, in every mode, and then takes the same windows, worker and audit.
+- **A person may request** a backup, CHECKDB, statistics update, index rebuild or file growth (`adba.usp_change_raise`). It always needs an approval, in every mode, and then takes the same windows, worker and audit. That includes `detect_only`, which switches off what aDBA does by itself; a fix that someone switched off on its own stays off for everybody.
+- **Without a window:** the person asking may choose not to wait for a maintenance window (`params.run_now`). Whoever approves is told so. A blackout still holds the change back, and aDBA's own requests can never carry the choice.
+- **A change of mode** closes aDBA's own requests that the new setting settles. Requests from people, and those a guard sent to a person, stay.
+- **Work already done** is not reported as done: a fix that finds nothing to do closes its change as cancelled by the system, with a note starting `Not needed:`. A full backup that a person asked for is always taken.
+- **An approved settings fix** (`fix_config_drift`) changes only the settings its request listed.
 - **A refused change** is not proposed again for the same target for `refused_change_pause_days` (7). Other targets are not held up by it.
 - **An accepted risk** (`adba.risk_acceptance`) stops alerts, scoring and fixes for one check until a date. Emergency checks cannot be accepted, and a warning that turns critical counts again.
 - **File growth** leaves room on the disk: `backup_min_free_mb`, or a tenth of a smaller disk.

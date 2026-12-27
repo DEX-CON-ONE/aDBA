@@ -94,6 +94,57 @@ test.describe('changes', () => {
     await expect(page.locator('body')).toContainText('The disk is being replaced');
   });
 
+  test('several requests are decided together, each on its own record', async ({ page }) => {
+    const tag = `T-many-${Date.now()}`;
+    const ids = [await raise(pool, 'grow_file', `${tag}-a`), await raise(pool, 'grow_file', `${tag}-b`), await raise(pool, 'grow_file', `${tag}-c`)];
+    await signIn(page, undefined, 'browser-approver');
+    await page.goto('/changes');
+    await page.getByRole('button', { name: 'Deny selected' }).click();
+    await expect(page.getByRole('heading', { name: 'Nothing selected' })).toBeVisible();
+
+    await page.goto('/changes');
+    for (const id of ids.slice(0, 2)) await page.locator(`input[name="pick:${id}"]`).check();
+    await page.getByRole('button', { name: 'Deny selected' }).click();
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Confirm: Deny 2 requests');
+    await expect(page.locator('.whatnow')).toHaveCount(2);
+    const status = async () => (await query(`SELECT status FROM adba.approval WHERE approval_id IN (${ids}) ORDER BY approval_id`)).map((r) => r.status);
+    expect(await status()).toEqual(['pending', 'pending', 'pending']);
+    await page.getByLabel('Reason (optional)').fill('Not this month');
+    await page.getByRole('button', { name: 'Confirm Deny' }).click();
+    await expect(page.locator('body')).toContainText('2 of 2 requests denied.');
+    expect(await status()).toEqual(['rejected', 'rejected', 'pending']);
+    const rows = await query(`SELECT closed_by, closed_note FROM adba.change_request WHERE approval_id IN (${ids.slice(0, 2)})`);
+    expect(rows).toEqual([0, 1].map(() => ({ closed_by: 'approver:browser-approver', closed_note: 'Not this month' })));
+  });
+
+  test('ending a session is never offered in bulk', async ({ page }) => {
+    await raise(pool, 'grow_file', `T-bulk-${Date.now()}`);
+    await raise(pool, 'grow_file', `T-bulk2-${Date.now()}`);
+    await query(`UPDATE adba.action_catalog SET tier = N'APPROVAL', enabled = 1 WHERE action_code = N'kill_blocker'`);
+    const id = await raise(pool, 'kill_blocker', `T-kill-${Date.now()}`);
+    await signIn(page);
+    await page.goto('/changes');
+    const card = page.locator('.finding').filter({ has: page.locator(`input[name=approval_id][value="${id}"]`) });
+    await expect(card).toHaveCount(1);
+    await expect(card.getByRole('checkbox')).toHaveCount(0);
+  });
+
+  test('a request can ask not to wait for the maintenance window', async ({ page }) => {
+    const table = `now_${Date.now()}`;
+    await signIn(page);
+    await page.goto('/changes/new?action=update_statistics');
+    await expect(page.getByRole('radio', { name: 'In the next maintenance window' })).toBeChecked();
+    await page.getByLabel('Database').selectOption('aDBA_BrowserTest');
+    await page.getByLabel('Schema').fill('adba');
+    await page.getByLabel('Table').fill(table);
+    await page.getByRole('radio', { name: /^As soon as it is approved/ }).check();
+    await page.getByLabel('Why is it needed?').fill('Slow now');
+    await page.getByRole('button', { name: 'Send the request' }).click();
+    await expect(page.locator('body')).toContainText('It does not wait for a maintenance window');
+    const [row] = await query(`SELECT TOP (1) run_now = JSON_VALUE(params, '$.run_now') FROM adba.change_request WHERE JSON_VALUE(params, '$.object_name') = N'${table}'`);
+    expect(row.run_now).toBe('true');
+  });
+
   test('a change that does not exist is a plain "not found"', async ({ page }) => {
     await signIn(page);
     for (const id of ['999999999', 'x', '1%20OR%201=1']) {
