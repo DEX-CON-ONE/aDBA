@@ -22,7 +22,7 @@
 
     SQL LOGIN. Give the account that runs this only these rights: the roles adba_reader,
     adba_approver and adba_operator in the aDBA database, VIEW SERVER STATE, and SELECT on
-    msdb.dbo.backupset. Without adba_operator the Settings page can be read but not changed.
+    msdb.dbo.backupset, msdb.dbo.sysjobs and msdb.dbo.sysjobhistory. Without adba_operator the Settings page can be read but not changed.
 
     SECURITY:
       * The database only ever sees SHA2_256(token). No token, hash, key, password or session
@@ -67,6 +67,12 @@ param(
     # X-Forwarded-For. Failed sign-ins then lock that address and not everybody. Leave it out when
     # there is no proxy, because a visitor could then send any address.
     [string]$ClientAddressHeader,
+
+    # Refuse every connection that does not come from this machine. For a reverse proxy on this
+    # machine that passes on the host name the visitor used (Tailscale serve, Caddy): the listener
+    # answers only to the name in -Prefix, so it then has to be http://+:8615/, which other
+    # machines can reach too.
+    [switch]$LocalProxyOnly,
 
     # No longer used: the app has its own health page.
     [string]$ReportUrl,
@@ -224,6 +230,12 @@ function Set-SessionCookie {
     $Response.Headers.Add('Set-Cookie', $cookie)
 }
 
+function Test-aDBALocalAddress {
+    param([Parameter(Mandatory = $true)][System.Net.IPAddress]$Address)
+    if ($Address.IsIPv4MappedToIPv6) { $Address = $Address.MapToIPv4() }
+    return [System.Net.IPAddress]::IsLoopback($Address)
+}
+
 function Get-DecisionStatusCode {
     param([string]$Result)
     switch ($Result) {
@@ -351,7 +363,7 @@ function Invoke-AppGet {
             if ($found.Change['approval_id'] -isnot [System.DBNull]) { $pending = Get-aDBAPortalApproval -ConnectionString $script:aDBAConnStr -ApprovalId $found.Change['approval_id'] }
             Write-HtmlPage -Response $Response -Status 200 -Html (ConvertTo-aDBAAppChangePage -App $app -Change $found.Change -Timeline $found.Timeline -Pending $pending)
         }
-        '/changes/new' { Write-RequestPage -Response $Response -App $app -ActionCode ([string]$query['action']) }
+        '/changes/new' { Write-RequestPage -Response $Response -App $app -ActionCode ([string]$query['action']) -Form @{ backup_type = [string]$query['backup_type'] } }
         '/activity' {
             $days = 7; $kind = 'all'
             if ([string]$query['days'] -in '1', '7', '30', '365') { $days = [int]$query['days'] }
@@ -400,6 +412,42 @@ function Invoke-ApprovalDecide {
     $nav = Get-aDBAAppNavHtml -App (Get-AppContext -User $Approver -SessionId $SessionId) -Active 'Changes'   # one fewer waiting
     Write-HtmlPage -Response $Response -Status (Get-DecisionStatusCode -Result $outcome.Result) -Html (
         ConvertTo-aDBAPortalResultPage -Result $outcome.Result -MustWait $outcome.MustWait -NextWindowUtc $outcome.NextWindowUtc -NavHtml $nav)
+}
+
+function Invoke-ApprovalMany {
+    # One decision about the requests ticked on the Changes page: first a page that lists them, then
+    # each is decided on its own, through the same path and with the same checks as a single one.
+    param($Response, [hashtable]$Form, [string]$Approver, [string]$SessionId)
+    $app = Get-AppContext -User $Approver -SessionId $SessionId
+    $decision = [string]$Form['decision']
+    [long]$n = 0
+    $picked = @(foreach ($k in $Form.Keys) { if ($k -clike 'pick:*' -and [long]::TryParse($k.Substring(5), [ref]$n)) { $n } })
+    $rows = @()
+    if ($picked.Count -gt 0) {
+        $rows = @((Get-aDBAPortalPendingApprovals -ConnectionString $script:aDBAConnStr).Rows |
+            Where-Object { $picked -contains [long]$_['approval_id'] -and [string]$_['action_code'] -notin 'repair_corruption', 'kill_blocker' })
+    }
+    if ($decision -cnotin 'approve', 'deny' -or $rows.Count -eq 0) {
+        Write-HtmlPage -Response $Response -Status 400 -Html (ConvertTo-aDBAAppMessagePage -App $app -Active 'Changes' -Title 'Nothing selected' `
+            -Message 'Nothing was decided. Select requests that are still waiting on the Changes page, then approve or deny them.')
+        return
+    }
+    if ([string]$Form['confirm'] -ne '1') {
+        Write-HtmlPage -Response $Response -Status 200 -Html (ConvertTo-aDBAPortalConfirmManyPage -Row $rows -Decision $decision -Nonce $app.Nonce -NavHtml (Get-aDBAAppNavHtml -App $app -Active 'Changes'))
+        return
+    }
+    $note = [string]$Form['note']
+    if ($note.Length -gt 1000) { $note = $note.Substring(0, 1000) }
+    $done = 0
+    foreach ($row in $rows) {
+        $outcome = Invoke-aDBADashboardDecision -ApprovalId ([long]$row['approval_id']) -Decision $decision -Approver $Approver -Note $note.Trim()
+        Write-Host "  page decision=$decision approval_id=$($row['approval_id']) result=$($outcome.Result) actor=approver:$Approver"
+        if ($outcome.Result -in 'approved', 'rejected') { $done++ }
+    }
+    $word = 'approved'; if ($decision -eq 'deny') { $word = 'denied' }
+    $text = "$done of $($picked.Count) requests $word."
+    if ($done -lt $picked.Count) { $text += ' The others had already been decided or withdrawn.' }
+    Write-HtmlPage -Response $Response -Status 200 -Html (ConvertTo-aDBAAppMessagePage -App (Get-AppContext -User $Approver -SessionId $SessionId) -Active 'Changes' -Title $(if ($decision -eq 'deny') { 'Denied' } else { 'Approved' }) -Message $text)
 }
 
 function Get-FormInteger {
@@ -458,7 +506,7 @@ function Invoke-AppPost {
         return
     }
     # Every path below changes something. These need no more than an account; the rest need an admin.
-    if ($Path -notin '/approvals/decide', '/changes/new', '/changes/cancel' -and (Get-aDBAApproverRole -Path $approverFile -Name $User) -ne 'admin') {
+    if ($Path -notin '/approvals/decide', '/approvals/many', '/changes/new', '/changes/cancel' -and (Get-aDBAApproverRole -Path $approverFile -Name $User) -ne 'admin') {
         Write-NotAllowed -Response $Response -App (Get-AppContext -User $User -SessionId $SessionId)
         return
     }
@@ -466,10 +514,12 @@ function Invoke-AppPost {
     $refuse = { param($text) Get-AppContext -User $User -SessionId $SessionId -ErrorText $text }
     switch ($Path) {
         '/approvals/decide' { Invoke-ApprovalDecide -Response $Response -Form $form -Approver $User -SessionId $SessionId }
+        '/approvals/many' { Invoke-ApprovalMany -Response $Response -Form $form -Approver $User -SessionId $SessionId }
         '/changes/new' {
             $values = @{ action_code = [string]$form['action']; reason = [string]$form['reason'] }
             foreach ($f in 'database_name', 'schema_name', 'object_name', 'index_name', 'file_name', 'backup_type') { if ([string]$form[$f]) { $values[$f] = [string]$form[$f] } }
             if ($form.ContainsKey('new_size_mb')) { $values['new_size_mb'] = Get-FormInteger $form['new_size_mb'] }
+            if ([string]$form['run_now'] -eq '1') { $values['run_now'] = $true }
             $r = Invoke-AsPerson -Procedure 'usp_change_raise' -Values $values -User $User
             if ($r.Ok) { Write-Redirect -Response $Response -Location "/changes/view?id=$([long]$r.Output)&ok=requested" }
             else { Write-RequestPage -Response $Response -App (& $refuse $r.Message) -ActionCode ([string]$form['action']) -Form $form -Status 400 }
@@ -647,14 +697,14 @@ function Invoke-Route {
 
 $script:Routes = @(
     'GET /', 'GET /changes', 'GET /approvals', 'GET /changes/view', 'GET /changes/new', 'GET /activity', 'GET /settings', 'GET /risk',
-    'POST /approvals/decide', 'POST /changes/new', 'POST /changes/cancel', 'POST /risk/accept', 'POST /risk/revoke',
+    'POST /approvals/decide', 'POST /approvals/many', 'POST /changes/new', 'POST /changes/cancel', 'POST /risk/accept', 'POST /risk/revoke',
     'POST /settings/save', 'POST /settings/window', 'POST /settings/quiet', 'POST /signout')
 
 $listener = [System.Net.HttpListener]::new()
 $listener.Prefixes.Add($Prefix)
 $listener.Start()
 Write-Host "aDBA is running. Open $Prefix (Ctrl-C to stop)"
-if ($Prefix -notmatch '^(?i)(https://|http://(localhost|127\.0\.0\.1|\[::1\])[:/])' -and -not $baseUrlIsHttps) {
+if (-not $LocalProxyOnly -and $Prefix -notmatch '^(?i)(https://|http://(localhost|127\.0\.0\.1|\[::1\])[:/])' -and -not $baseUrlIsHttps) {
     Write-Warning 'This page can be reached from other machines without https, so passwords and links cross the network in clear text. Put a TLS reverse proxy in front and set approval.baseUrl to its https address.'
 }
 if (@(Get-aDBAApprover -Path $approverFile).Count -eq 0) {
@@ -672,6 +722,10 @@ try {
             $res.Headers.Add('Referrer-Policy', 'no-referrer')   # a link's address holds its token
             $res.Headers.Add('Content-Security-Policy',
                 "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+            if ($LocalProxyOnly -and -not (Test-aDBALocalAddress -Address $ctx.Request.RemoteEndPoint.Address)) {
+                Write-MessagePage -Response $res -Status 403 -Title 'Not allowed' -Message 'Open aDBA at its https address.' -NoBackLink
+                continue
+            }
             Invoke-Route -Request $ctx.Request -Response $res
         }
         catch {

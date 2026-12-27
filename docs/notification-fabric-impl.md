@@ -282,12 +282,18 @@ their local secret store. Without a key the app still works, and alerts link to 
   database. A session ends after 30 minutes idle or 8 hours, and restarting the app signs
   everyone out. Emailed links work without an account.
 - **Database rights:** give the app's login the roles `adba_reader`, `adba_approver` and
-  `adba_operator` in the aDBA database, `VIEW SERVER STATE`, and `SELECT` on `msdb.dbo.backupset`.
+  `adba_operator` in the aDBA database, `VIEW SERVER STATE`, and `SELECT` on `msdb.dbo.backupset`,
+  `msdb.dbo.sysjobs` and `msdb.dbo.sysjobhistory`.
   Leave out `adba_operator` to make the Settings page read-only for everyone.
 - **Other machines:** the app has no TLS. Put a reverse proxy with TLS in front, and set
   `approval.baseUrl` to the `https` address. Start the app with
   `-ClientAddressHeader X-Forwarded-For` if the proxy adds the visitor's address there (most do),
   so that wrong passwords lock that address and not everybody.
+  A proxy that passes on the visitor's host name, such as Tailscale serve or Caddy, gets "404" from
+  the default address. For one on the same machine, start the app with
+  `-Prefix http://+:8615/ -LocalProxyOnly`: it then answers to any name, and refuses every
+  connection from another machine. On Windows that prefix needs an administrator, or once
+  `netsh http add urlacl url=http://+:8615/ user=<account>`.
 
 **Prove it works** before you rely on it. This sends one message to every configured channel and
 exits with code 1 if any of them fails, or if none is configured:

@@ -79,7 +79,14 @@ try {
     & (Join-Path $PackageRoot 'tools/Verify-Install.ps1') -SqlInstance $SqlInstance
     Assert-That ($LASTEXITCODE -eq 0) 'Verify-Install passes'
 
+    # The change below ends every session in the database, and the installer has just started a job there.
+    $idle = Wait-Until -Seconds 120 {
+        (Invoke-Db -Database 'msdb' -Query "SELECT COUNT(*) FROM dbo.sysjobactivity a JOIN dbo.sysjobs j ON j.job_id = a.job_id WHERE j.name LIKE N'aDBA%' AND a.session_id = (SELECT MAX(session_id) FROM dbo.syssessions) AND a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL") -eq 0
+    }
+    Assert-That $idle 'the jobs started by the installer finish'
+    Stop-Service -Name $AgentServiceName
     Invoke-Db -Database 'master' -Query 'ALTER DATABASE aDBA SET RECOVERY FULL; ALTER DATABASE aDBA SET ACCELERATED_DATABASE_RECOVERY = ON WITH ROLLBACK IMMEDIATE;' | Out-Null
+    Start-Service -Name $AgentServiceName
 
     # The guide says Windows PowerShell 5.1 works too. Running it again is also the upgrade path.
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -SqlInstance $SqlInstance -DacpacPath $common.DacpacPath -SenderScriptPath $common.SenderScriptPath -LeastPrivilege | Out-Host

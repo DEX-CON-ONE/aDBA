@@ -52,27 +52,39 @@ ORDER BY m.canon_ref, r.check_id, r.day_utc;
 '@
 
 
-# What aDBA did in the last week, or plans, about each check. A fix that waits for its window has
-# no change request yet, only 'deferred' rows in the audit.
+# What aDBA did in the last week, or plans, about each check, and what people asked for. A fix that
+# waits for its window has no change request yet, only 'deferred' rows in the audit. After a failed
+# backup or integrity check, adba.usp_process_remediations leaves that database alone for a while.
 $script:CheckChangesQuery = @'
 SET NOCOUNT ON;
 WITH c AS
 (
-    SELECT cr.change_id, cr.action_code, cr.state, cr.trigger_ref, cr.closed_utc, cr.closed_by, cr.closed_note, seen_utc = cr.modified_utc
+    SELECT cr.change_id, cr.action_code, cr.state, cr.trigger_ref, cr.closed_utc, cr.closed_by, cr.closed_note, seen_utc = cr.modified_utc,
+           manual_ref = CASE WHEN cr.trigger_ref NOT LIKE N'manual:%' THEN NULL
+                             WHEN cr.action_code = N'run_backup' THEN CASE WHEN JSON_VALUE(cr.params, N'$.backup_type') = N'log' THEN N'B2' ELSE N'B1' END
+                             WHEN cr.action_code = N'run_checkdb' THEN N'C1' WHEN cr.action_code = N'update_statistics' THEN N'J1'
+                             WHEN cr.action_code = N'index_rebuild' THEN N'J2' WHEN cr.action_code = N'grow_file' THEN N'D1' END,
+           retry_utc = CASE WHEN cr.state = N'failed' AND cr.trigger_ref LIKE N'chk:%' THEN
+                            CASE cr.action_code WHEN N'run_checkdb' THEN DATEADD(HOUR, 20, cr.closed_utc)
+                                                WHEN N'run_backup' THEN DATEADD(MINUTE, ISNULL(TRY_CONVERT(INT, (SELECT config_value FROM adba.config
+                                                     WHERE config_key = N'remediation_reopen_after_minutes')), 60), cr.closed_utc) END END,
+           must_wait = CONVERT(BIT, NULL)
     FROM adba.change_request cr
-    WHERE cr.trigger_ref LIKE N'chk:%' AND (cr.closed_utc IS NULL OR cr.closed_utc > DATEADD(DAY, -7, SYSUTCDATETIME()))
+    WHERE (cr.trigger_ref LIKE N'chk:%' OR cr.trigger_ref LIKE N'manual:%') AND (cr.closed_utc IS NULL OR cr.closed_utc > DATEADD(DAY, -7, SYSUTCDATETIME()))
     UNION ALL
-    SELECT NULL, p.action_code, N'planned', p.trigger_ref, NULL, NULL, NULL, p.last_utc FROM
+    SELECT NULL, p.action_code, N'planned', p.trigger_ref, NULL, NULL, NULL, p.last_utc, NULL, NULL, w.must_wait FROM
     (
         SELECT ra.action_code, ra.trigger_ref, last_utc = MAX(ra.started_utc)
         FROM adba.remediation_audit ra
         WHERE ra.outcome = N'deferred' AND ra.trigger_ref LIKE N'chk:%' AND ra.started_utc > DATEADD(DAY, -1, SYSUTCDATETIME())
         GROUP BY ra.action_code, ra.trigger_ref
     ) p
+    CROSS APPLY adba.ufn_approved_action_wait(
+        (SELECT action_code = p.action_code FOR JSON PATH, WITHOUT_ARRAY_WRAPPER), @@SERVERNAME, CONVERT(DATETIME2(0), SYSDATETIME())) w
     WHERE NOT EXISTS (SELECT 1 FROM adba.change_request x
                       WHERE x.action_code = p.action_code AND x.trigger_ref = p.trigger_ref AND (x.closed_utc IS NULL OR x.requested_utc >= p.last_utc))
 )
-SELECT c.*, canon_ref = LEFT(r.ref, CHARINDEX(N':', r.ref + N':') - 1)
+SELECT c.*, canon_ref = COALESCE(c.manual_ref, LEFT(r.ref, CHARINDEX(N':', r.ref + N':') - 1))
 FROM c CROSS APPLY (SELECT ref = SUBSTRING(c.trigger_ref, 5, 256)) r
 ORDER BY CASE WHEN c.closed_utc IS NULL THEN 0 ELSE 1 END, c.seen_utc DESC;
 '@
@@ -85,6 +97,20 @@ SELECT name, state_desc, recovery_model_desc, is_secondary, takes_backups, size_
        checkdb_age_min = DATEDIFF(MINUTE, last_good_checkdb, GETDATE())
 FROM adba.vw_database_protection
 ORDER BY name;
+'@
+
+# The jobs behind the "Agent job failures" finding, by the same rule as that check (G1).
+$script:FailedJobsQuery = @'
+SELECT j.name, t.failed_at
+FROM msdb.dbo.sysjobhistory h
+JOIN msdb.dbo.sysjobs j ON j.job_id = h.job_id
+CROSS APPLY (SELECT failed_at = CONVERT(DATETIME, CONVERT(CHAR(8), h.run_date), 112)
+                    + CONVERT(DATETIME, STUFF(STUFF(RIGHT(CONCAT('00000', h.run_time), 6), 5, 0, ':'), 3, 0, ':'))) t
+WHERE h.step_id = 0 AND h.run_status = 0
+  AND NOT EXISTS (SELECT 1 FROM msdb.dbo.sysjobhistory later
+                  WHERE later.job_id = h.job_id AND later.step_id = 0 AND later.instance_id > h.instance_id)
+  AND t.failed_at > DATEADD(HOUR, -24, GETDATE())
+ORDER BY h.instance_id DESC;
 '@
 
 function Get-QueryTable {
@@ -101,9 +127,9 @@ function Get-QueryTable {
 function Get-aDBAHealthData {
     <#
     .SYNOPSIS
-        Everything the health page shows: Report (usp_health_report), History, Changes and Protection.
+        Everything the health page shows: Report (usp_health_report), History, Changes, Protection and FailedJobs.
     .DESCRIPTION
-        The last three are extras. One that cannot be read, because the database is older or the
+        All but the first are extras. One that cannot be read, because the database is older or the
         login may not see it, is $null and named in Warnings, and the page leaves it out.
     #>
     [CmdletBinding()]
@@ -120,13 +146,13 @@ function Get-aDBAHealthData {
     if ($report.Tables.Count -lt 6) {
         throw ("adba.usp_health_report returned {0} result set(s), expected at least 6. Is the installed DACPAC up to date?" -f $report.Tables.Count)
     }
-    $extra = @{ History = $null; Changes = $null; Protection = $null }
+    $extra = @{ History = $null; Changes = $null; Protection = $null; FailedJobs = $null }
     $warnings = [System.Collections.Generic.List[string]]::new()
-    foreach ($part in @(@('History', $script:HistoryQuery), @('Changes', $script:CheckChangesQuery), @('Protection', $script:ProtectionQuery))) {
+    foreach ($part in @(@('History', $script:HistoryQuery), @('Changes', $script:CheckChangesQuery), @('Protection', $script:ProtectionQuery), @('FailedJobs', $script:FailedJobsQuery))) {
         try { $extra[$part[0]] = Get-QueryTable -Connection $Connection -Query $part[1] }
         catch { $warnings.Add("$($part[0]) is unavailable, so the page leaves it out: $($_.Exception.Message)") }
     }
-    return [pscustomobject]@{ Report = $report; History = $extra.History; Changes = $extra.Changes; Protection = $extra.Protection; Warnings = $warnings }
+    return [pscustomobject]@{ Report = $report; History = $extra.History; Changes = $extra.Changes; Protection = $extra.Protection; FailedJobs = $extra.FailedJobs; Warnings = $warnings }
 }
 
 # --- The app's pages --------------------------------------------------------------------
@@ -200,11 +226,13 @@ SELECT TOP (500) x.* FROM
 (
     SELECT at_utc = ra.started_utc, kind = N'fix', subject = ra.action_code, target = ra.trigger_ref, ra.change_id,
            result = CASE WHEN ra.outcome = N'success' AND ra.completed_utc IS NULL THEN N'queued'
+                         WHEN ra.outcome = N'success' AND sk.reason IS NOT NULL THEN N'not_needed'
                          WHEN ra.outcome = N'blocked' AND ra.completed_utc IS NOT NULL THEN N'cancelled'
                          WHEN ra.outcome = N'blocked' THEN N'asked' ELSE ra.outcome END,
-           actor = ra.actor, detail = CASE WHEN ra.outcome = N'failed' OR (ra.outcome <> N'deferred' AND ra.completed_utc IS NOT NULL) THEN ra.error_text END,
+           actor = ra.actor, detail = CASE WHEN ra.outcome = N'failed' OR (ra.outcome <> N'deferred' AND ra.completed_utc IS NOT NULL) THEN COALESCE(ra.error_text, sk.reason) END,
            old_value = CONVERT(NVARCHAR (MAX), NULL), new_value = CONVERT(NVARCHAR (MAX), NULL)
     FROM adba.remediation_audit ra
+    CROSS APPLY (SELECT reason = CASE WHEN ISJSON(ra.after_snapshot) = 1 THEN JSON_VALUE(ra.after_snapshot, N'$.skipped') END) sk
     WHERE ra.started_utc >= DATEADD(DAY, -@days, SYSUTCDATETIME())
     UNION ALL
     SELECT a.decided_utc, N'decision', a.action_code, cr.trigger_ref, cr.change_id,
@@ -355,7 +383,7 @@ WHERE cfg.check_id = @id;
 # Start-aDBAApp.ps1, because they need the token.
 $script:Procedures = @{
     usp_change_raise         = @{ action_code = 'NVarChar:64'; reason = 'NVarChar:1000'; database_name = 'NVarChar:128'; schema_name = 'NVarChar:128'
-                                  object_name = 'NVarChar:128'; index_name = 'NVarChar:128'; file_name = 'NVarChar:128'; new_size_mb = 'Int'; backup_type = 'NVarChar:10' }
+                                  object_name = 'NVarChar:128'; index_name = 'NVarChar:128'; file_name = 'NVarChar:128'; new_size_mb = 'Int'; backup_type = 'NVarChar:10'; run_now = 'Bit' }
     usp_change_cancel        = @{ change_id = 'BigInt'; reason = 'NVarChar:1000' }
     usp_set_remediation_mode = @{ mode = 'NVarChar:30' }
     usp_set_action           = @{ action_code = 'NVarChar:64'; setting = 'NVarChar:16' }

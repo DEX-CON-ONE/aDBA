@@ -23,6 +23,7 @@ BEGIN
     CROSS APPLY (SELECT enabled = CONVERT(BIT, CASE WHEN @setting = N'off' THEN 0 ELSE 1 END),
                         tier = CASE @setting WHEN N'automatic' THEN N'SAFE_AUTO' WHEN N'ask' THEN N'APPROVAL' ELSE a.tier END) n
     WHERE a.action_code = @action_code AND (a.enabled <> n.enabled OR a.tier <> n.tier);
+    EXEC adba.usp_change_withdraw @actor = @actor;
     EXEC sys.sp_set_session_context @key = N'adba_actor', @value = NULL;
 END;
 GO

@@ -54,7 +54,8 @@
 --   once a check has already failed made each nightly backup later than the last, until one fell
 --   due after the window closed and that night was missed. So while a window is open, a database
 --   that would pass the check's warning age before the NEXT window opens is dealt with now. It
---   must already be past half that age, so an ordinary nightly window never does it twice.
+--   must already be past half that age, or have been done outside a window (by hand, say), so an
+--   ordinary nightly window never does it twice and an evening backup does not leave a gap.
 --   Only where aDBA did the last one: a server with its own backup or CHECKDB job is left to it
 --   until the check fails. Only while the action is SAFE_AUTO: nobody is asked to approve work
 --   on a healthy database.
@@ -97,21 +98,7 @@ BEGIN
     BEGIN
         EXEC adba.usp_approval_expire;
 
-        -- Only the worker fills completed_utc on a success; the dispatcher's own row leaves it NULL.
-        UPDATE mc
-            SET last_check_date = NULL
-        FROM dbo.sqlwatch_meta_check mc
-        LEFT JOIN dbo.sqlwatch_config_check cfg ON cfg.check_id = mc.check_id
-        JOIN adba.check_meta m
-            ON m.check_id = mc.check_id OR m.check_template_id = cfg.check_template_id
-        WHERE mc.sql_instance = @sql_instance
-          AND EXISTS (SELECT 1 FROM adba.remediation_audit ra
-                      WHERE ra.sql_instance = @sql_instance
-                        AND ra.action_code = m.action_code
-                        AND ra.outcome = N'success'
-                        AND ra.completed_utc > mc.last_check_date
-                        AND ( mc.base_object_name IS NULL
-                              OR ra.trigger_ref = CONCAT(N'chk:', m.canon_ref, N':', mc.base_object_name) ));
+        EXEC adba.usp_recheck_fixed;
     END;
 
     -- Is a server-wide maintenance window open, and how long until the next one opens?
@@ -121,6 +108,8 @@ BEGIN
            @next_window_h = DATEDIFF(MINUTE, @at_local, DATEADD(MINUTE, @utc_to_local_min, w.next_open_utc)) / 60.0
     FROM adba.ufn_window_resolve(@at_local, NULL, N'instance') w;
     SET @next_window_h = ISNULL(@next_window_h, 100000);   -- no later window is planned
+    -- A fix put off before someone changed the windows is looked at afresh: the new hours may allow it.
+    DECLARE @windows_changed_utc DATETIME2 (3) = ISNULL((SELECT MAX(modified_utc) FROM adba.maintenance_window), '1900-01-01');
 
     -- The breached, action-linked checks to consider this tick. We read the engine's
     -- per-check latest result (dbo.sqlwatch_meta_check) joined to the aDBA sidecar.
@@ -293,6 +282,27 @@ BEGIN
                 WHERE wt.blocking_session_id IS NOT NULL
                   AND wt.blocking_session_id <> 0
                 ORDER BY wt.wait_duration_ms DESC, wt.blocking_session_id ASC;
+
+                -- Everyone held up, also behind other waiting sessions. For the person who decides:
+                -- the victim_count guard goes on counting only those directly behind the blocker.
+                IF @context IS NOT NULL
+                BEGIN
+                    DECLARE @waits TABLE (session_id INT NOT NULL, blocker INT NOT NULL);
+                    DECLARE @held TABLE (session_id INT NOT NULL PRIMARY KEY);
+                    DECLARE @head INT = CONVERT(INT, JSON_VALUE(@context, N'$.blocker_spid')), @held_up INT;
+                    DELETE FROM @waits;
+                    DELETE FROM @held;
+                    INSERT INTO @waits (session_id, blocker)
+                    SELECT DISTINCT session_id, blocking_session_id FROM sys.dm_os_waiting_tasks
+                    WHERE session_id IS NOT NULL AND blocking_session_id <> 0 AND blocking_session_id <> session_id;
+                    INSERT INTO @held (session_id) SELECT DISTINCT session_id FROM @waits WHERE blocker = @head;
+                    WHILE @@ROWCOUNT > 0
+                        INSERT INTO @held (session_id)
+                        SELECT DISTINCT w.session_id FROM @waits w JOIN @held h ON h.session_id = w.blocker
+                        WHERE w.session_id <> @head AND NOT EXISTS (SELECT 1 FROM @held x WHERE x.session_id = w.session_id);
+                    SET @held_up = (SELECT COUNT(*) FROM @held);
+                    IF @held_up > 0 SET @context = JSON_MODIFY(@context, N'$.sessions_held_up', @held_up);
+                END;
             END
 
             -- ---- E2: worst cached plan -> clear_single_plan -------------------
@@ -462,7 +472,9 @@ BEGIN
                         OR DATEDIFF(HOUR, bk.last_backup, GETDATE()) > @max_age_h
                         OR ( @backup_type = N'FULL' AND @window_open = 1 AND @run_ahead = 1
                              AND bk.last_own = bk.last_backup
-                             AND DATEDIFF(HOUR, bk.last_backup, GETDATE()) * 2 > @max_age_h
+                             AND ( DATEDIFF(HOUR, bk.last_backup, GETDATE()) * 2 > @max_age_h
+                                   OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(bk.last_backup, NULL, N'instance') w
+                                              WHERE w.is_open = 0) )
                              AND DATEDIFF(HOUR, bk.last_backup, GETDATE()) + @next_window_h > @max_age_h ) )
                   AND ( @backup_type = N'FULL'
                         OR ( d.recovery_model_desc = N'FULL'
@@ -477,7 +489,7 @@ BEGIN
                         AND ra.trigger_ref = CONCAT(N'chk:', @canon_ref, N':', d.name)
                         AND ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
                         AND ( ra.outcome IN (N'success', N'failed')
-                              OR ( ra.outcome = N'deferred'
+                              OR ( ra.outcome = N'deferred' AND ra.started_utc >= @windows_changed_utc
                                    AND ( @window_open = 0
                                          OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(
                                                         DATEADD(MINUTE, @utc_to_local_min, ra.started_utc), NULL, N'instance') w
@@ -519,7 +531,9 @@ BEGIN
                         OR ( @window_open = 1 AND @run_ahead = 1
                              -- aDBA did the last one: SQL Server records its start, the audit its end
                              AND (p.recorded IS NULL OR p.recorded <= o.own)
-                             AND a.age_h * 2 > @max_age_d * 24
+                             AND ( a.age_h * 2 > @max_age_d * 24
+                                   OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(g.last_good, NULL, N'instance') w
+                                              WHERE w.is_open = 0) )
                              AND a.age_h + @next_window_h > @max_age_d * 24 ) )
                   AND NOT EXISTS
                   (
@@ -530,7 +544,7 @@ BEGIN
                         AND ( ra.outcome = N'failed' AND ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(HOUR, -20, SYSUTCDATETIME())
                               OR ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
                                  AND ( ra.outcome = N'success'
-                                       OR ra.outcome = N'deferred'
+                                       OR ra.outcome = N'deferred' AND ra.started_utc >= @windows_changed_utc
                                           AND ( @window_open = 0
                                                 OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(
                                                                DATEADD(MINUTE, @utc_to_local_min, ra.started_utc), NULL, N'instance') w
@@ -646,8 +660,9 @@ BEGIN
             ELSE IF @action_code = N'fix_config_drift'
             BEGIN
                 DECLARE @plan NVARCHAR (MAX) = NULL;
-                EXEC adba.usp_fix_config_drift @plan_only = 1, @before = @plan OUTPUT;
-                IF @plan <> N'[]' SET @context = N'{}';
+                EXEC adba.usp_fix_config_drift @plan_only = 1, @settings = @plan OUTPUT;
+                -- Shown to the person who decides, and the limit of what an approval may change.
+                IF @plan IS NOT NULL SET @context = (SELECT settings = JSON_QUERY(@plan) FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
             END
             ELSE IF @action_code = N'remove_crash_dumps'
             BEGIN
@@ -719,7 +734,7 @@ BEGIN
                   AND ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
                   -- a deferral made while no window was open stops counting once one opens
                   AND ( ra.outcome = N'success'
-                        OR ( ra.outcome = N'deferred'
+                        OR ( ra.outcome = N'deferred' AND ra.started_utc >= @windows_changed_utc
                              AND ( @window_open = 0
                                    OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(
                                                   DATEADD(MINUTE, @utc_to_local_min, ra.started_utc), NULL, N'instance') w

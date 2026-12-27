@@ -141,8 +141,8 @@ summary, and it alerts you when one stops reporting. Setup: [`docs/central-view.
   was last backed up and checked for corruption. A finding you can live with can be accepted for
   a while, with a reason.
 - **Changes**: what waits for your decision, with the facts it is based on, then what is scheduled
-  and what has finished. You can request a change yourself, such as a backup or an index rebuild,
-  and cancel one that has not started.
+  and what has finished. Decide one request or several together. You can request a change yourself,
+  such as a backup or an index rebuild, for the next window or at once, and cancel one that has not started.
 - **Activity**: what aDBA did, who decided, and who changed which setting.
 - **Settings**: what aDBA may do by itself, maintenance windows, quiet periods, checks, alerts and
   limits.

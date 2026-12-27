@@ -290,7 +290,7 @@ OUTER APPLY (
 -- When an approval would run: the same rule the worker applies, on the descriptor
 -- adba.usp_approval_decide would queue.
 CROSS APPLY adba.ufn_approved_action_wait(
-    (SELECT action_code = a.action_code, approval_id = a.approval_id, params = JSON_QUERY(q.params_json)
+    (SELECT action_code = a.action_code, approval_id = a.approval_id, params = JSON_QUERY(COALESCE(cr.params, q.params_json))
      FOR JSON PATH, WITHOUT_ARRAY_WRAPPER),
     ISNULL(i.sql_instance, @@SERVERNAME), CONVERT(DATETIME2(0), SYSDATETIME())) w
 WHERE a.status = N'pending'
@@ -361,7 +361,7 @@ function Get-PortalTimingHtml {
     param([object]$MustWait, [object]$NextWindowUtc)
     if ("$MustWait" -notin @('True', '1')) { return 'It runs within a few minutes.' }
     if ($null -eq $NextWindowUtc -or $NextWindowUtc -is [System.DBNull]) {
-        return 'It needs a maintenance window and none is scheduled, so it will not run until you add one.'
+        return 'It has to wait: a blackout covers this time, or no maintenance window is due. The windows are under Settings.'
     }
     return 'It waits for the next maintenance window, which opens at <strong>' +
         (Get-PortalUtcText -Value $NextWindowUtc) + '</strong>.'
@@ -372,10 +372,31 @@ $script:FactLabels = [ordered]@{
     file_name = 'File'; current_size_mb = 'Size now'; new_size_mb = 'New size'; used_mb = 'Space used in it'; disk_free_mb = 'Free disk space'
     blocker_login = 'Login'; blocker_host = 'Computer'; blocker_app = 'Program'; blocker_spid = 'Session'; blocker_database = 'Database'
     blocker_status = 'Session is'; open_transactions = 'Open transactions'; last_request = 'Last request started'; block_seconds = 'Blocking for'
-    victim_count = 'Sessions waiting'; log_bytes = 'Log to undo'; last_query = 'Last query'
+    sessions_held_up = 'Sessions held up'; victim_count = 'Directly behind it'; log_bytes = 'Log to undo'; last_query = 'Last query'; run_now = 'When to run'
+    database = 'Database'; setting = 'Setting'; old_value = 'Now'; new_value = 'Will be'; value = 'Value'; size_mb = 'Size'; login = 'Login'; host = 'Computer'; program = 'Program'
+    file = 'File'; bytes = 'Size in bytes'; destination = 'Written to'; type = 'Type'; skipped = 'Not needed because'; estimate_mb = 'Estimated size'; free_mb = 'Free disk space'; base_full = 'Full backup taken first'; session_id = 'Session'
 }
 # For the engine, not for a person.
-$script:HiddenFacts = @('blocker_login_time', 'blocker_is_system', 'plan_handle')
+$script:HiddenFacts = @('blocker_login_time', 'blocker_is_system', 'plan_handle', 'dispatch_audit_id', 'is_reversible', 'captured_utc', 'completed_utc', 'action_code', 'action', 'platform_mi')
+
+function Get-PortalRowsHtml {
+    <#
+    .SYNOPSIS
+        Renders a list of like objects, such as the settings a fix changes, as a table.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([object[]]$Row)
+    $names = @($Row | ForEach-Object { $_.PSObject.Properties.Name } | Select-Object -Unique)
+    $head = foreach ($n in $names) { '<th>' + (Get-PortalHtmlText -Value $(if ($script:FactLabels.Contains($n)) { $script:FactLabels[$n] } else { $n })) + '</th>' }
+    $body = foreach ($r in $Row) {
+        '<tr>' + (@(foreach ($n in $names) {
+            $v = ''; if ($r.PSObject.Properties[$n]) { $v = $r.$n }
+            '<td>' + $(if ($n -eq 'database' -and -not $v) { 'whole server' } else { Get-PortalHtmlText -Value $v }) + '</td>'
+        }) -join '') + '</tr>'
+    }
+    return '<div class="scroll"><table><thead><tr>' + ($head -join '') + '</tr></thead><tbody>' + ($body -join '') + '</tbody></table></div>'
+}
 
 function Get-PortalFactsHtml {
     <#
@@ -401,7 +422,7 @@ function Get-PortalFactsHtml {
             if ($null -ne $p.Value -and -not $facts.Contains($p.Name) -and $p.Name -notin $script:HiddenFacts) { $facts[$p.Name] = $p.Value }
         }
     }
-    $names = @($script:FactLabels.Keys | Where-Object { $facts.Contains($_) }) + @($facts.Keys | Where-Object { -not $script:FactLabels.Contains($_) -and $_ -ne 'blocked' })
+    $names = @($script:FactLabels.Keys | Where-Object { $facts.Contains($_) }) + @($facts.Keys | Where-Object { -not $script:FactLabels.Contains($_) -and $_ -notin 'blocked', 'settings' })
     $sb = [System.Text.StringBuilder]::new()
     foreach ($n in $names) {
         $label = $n; if ($script:FactLabels.Contains($n)) { $label = $script:FactLabels[$n] }
@@ -409,6 +430,8 @@ function Get-PortalFactsHtml {
         if ($n -like '*_mb') { $value = ([double]$value).ToString('N0', [cultureinfo]::InvariantCulture) + ' MB' }
         elseif ($n -eq 'log_bytes') { $value = ([double]$value / 1MB).ToString('N1', [cultureinfo]::InvariantCulture) + ' MB' }
         elseif ($n -eq 'block_seconds') { $value = "$value seconds" }
+        elseif ($value -is [bool] -and $n -ne 'run_now') { $value = $(if ($value) { 'yes' } else { 'no' }) }
+        elseif ($n -eq 'run_now') { $value = 'As soon as it is approved, without waiting for a maintenance window' }
         $text = Get-PortalHtmlText -Value $value
         if ($n -eq 'last_query') { $text = "<pre>$text</pre>" }
         [void]$sb.Append('<dt>' + (Get-PortalHtmlText -Value $label) + '</dt><dd>' + $text + '</dd>')
@@ -420,6 +443,7 @@ function Get-PortalFactsHtml {
         }
         [void]$sb.Append('<dt>Who is waiting</dt><dd><ul style="margin:0;padding-left:18px">' + ($rows -join '') + '</ul></dd>')
     }
+    if ($facts.Contains('settings')) { $raw = (Get-PortalRowsHtml -Row @($facts['settings'])) + $raw }
     if ($sb.Length -eq 0) { return $raw }
     return '<dl class="kv">' + $sb.ToString() + '</dl>' + $raw
 }
@@ -450,7 +474,7 @@ function Get-PortalPriorRunsHtml {
 $script:PortalCss = @'
 .wrap.narrow { max-width:760px; }
 .signin { max-width:400px; margin:48px auto; } .signin h1 { font-size:22px; }
-h1, h3 { overflow-wrap:anywhere; } label.f { display:block; font-size:14px; font-weight:600; margin:16px 0 4px; } .hint { font-size:13px; color:var(--muted); margin:3px 0 0; }
+h1, h3 { overflow-wrap:anywhere; } label.f, legend.f { display:block; font-size:14px; font-weight:600; margin:16px 0 4px; } .hint { font-size:13px; color:var(--muted); margin:3px 0 0; }
 input, select, textarea { font:inherit; color:var(--ink); background:var(--panel); border:1px solid #7d8b9a; border-radius:6px; padding:8px 10px; max-width:100%; }
 .signin input, .wide { width:100%; } textarea { width:100%; min-height:76px; resize:vertical; } input[type=checkbox], input[type=radio] { width:17px; height:17px; vertical-align:-3px; margin:0 6px 0 0; accent-color:#15803d; }
 input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible { outline:3px solid var(--brand); outline-offset:2px; }
@@ -463,9 +487,10 @@ button.plain { font-weight:400; font-size:13px; padding:4px 10px; } .nav button.
 .okmsg { background:var(--panel); border:1px solid var(--ok); border-left-width:6px; border-radius:8px; padding:10px 14px; margin:0 0 16px; }
 .finding { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:18px 22px; margin:0 0 14px; } .finding h3 { font-size:18px; margin:4px 0; } .finding p { margin:6px 0; }
 .finding .sev { margin-right:10px; } .muted { color:var(--muted); font-size:14px; }
-dl.kv { display:grid; grid-template-columns:max-content 1fr; gap:4px 18px; margin:12px 0; font-size:14px; } dl.kv dt { color:var(--muted); } dl.kv dd { margin:0; overflow-wrap:anywhere; } @media (max-width:560px) { dl.kv { grid-template-columns:1fr; gap:0; } dl.kv dd { margin-bottom:10px; } }
+dl.kv { display:grid; grid-template-columns:max-content 1fr; gap:4px 18px; margin:12px 0; font-size:14px; } dl.kv dt { color:var(--muted); } dl.kv dd { margin:0; overflow-wrap:anywhere; } @media (max-width:560px) { dl.kv { grid-template-columns:1fr; gap:0; } dl.kv dd { margin-bottom:10px; } .story, .story > tbody, .story > tbody > tr, .story > tbody > tr > td { display:block; border:0; padding:2px 0; } .story > thead { display:none; } .story > tbody > tr { border-top:1px solid var(--line); padding:10px 0; } }
 pre { white-space:pre-wrap; overflow-wrap:anywhere; background:var(--faint); border-radius:6px; padding:8px 10px; margin:0; font:13px/1.45 Consolas,ui-monospace,monospace; max-height:220px; overflow:auto; }
 .forms { margin-top:14px; display:flex; gap:10px; flex-wrap:wrap; align-items:center; } form.inline { display:inline; }
+.pick { float:right; font-size:14px; font-weight:600; } .vh { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); } fieldset { border:0; padding:0; margin:0; } legend.f { padding:0; } fieldset label { display:block; margin:4px 0; }
 .whatnow { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px 20px; margin:14px 0; } .cancel { font-size:14px; }
 '@
 
@@ -527,7 +552,7 @@ function ConvertTo-aDBAPortalConfirmPage {
     $displayName = Get-PortalHtmlText -Value $plainName
     $target = Get-PortalHtmlText -Value (Get-ReportTargetText -TriggerRef $Row['trigger_ref'])
     if ($target) { $target = " on <strong>$target</strong>" }
-    $paramsHtml = Get-PortalFactsHtml -Json $Row['params_json']
+    $paramsHtml = Get-PortalFactsHtml -Json $Row['context_json'], $Row['params_json']
 
     $decisionLabel = switch ($Decision) { 'approve' { 'Approve' } 'deny' { 'Deny' } 'ack' { 'Acknowledge' } }
     $sb = [System.Text.StringBuilder]::new()
@@ -569,6 +594,44 @@ function ConvertTo-aDBAPortalConfirmPage {
     }
 
     return Get-PortalPageShell -Title "Confirm $decisionLabel, $plainName" -BodyHtml $sb.ToString() -NavHtml $NavHtml
+}
+
+function ConvertTo-aDBAPortalConfirmManyPage {
+    <#
+    .SYNOPSIS
+        Renders the confirm step for one decision about several requests.
+    .PARAMETER Row
+        The pending rows it covers, as read just now.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)][object[]]$Row,
+        [Parameter(Mandatory = $true)][ValidateSet('approve', 'deny')][string]$Decision,
+        [Parameter(Mandatory = $true)][string]$Nonce,
+        [string]$NavHtml
+    )
+    $label = 'Approve'; $lede = 'aDBA will run these fixes.'
+    if ($Decision -eq 'deny') { $label = 'Deny'; $lede = 'These requests are closed and nothing runs. The problems stay on the health page until they are gone.' }
+    $sb = [System.Text.StringBuilder]::new()
+    [void]$sb.Append("<h1>Confirm: $label $($Row.Count) requests</h1><p class=`"lede`">$lede Any emailed links for them stop working.</p>")
+    $fields = ''
+    foreach ($r in $Row) {
+        $id = [long]$r['approval_id']
+        $fields += "<input type=`"hidden`" name=`"pick:$id`" value=`"1`">"
+        $target = Get-PortalHtmlText -Value (Get-ReportTargetText -TriggerRef $r['trigger_ref'])
+        [void]$sb.Append('<div class="whatnow"><p><b>' + (Get-PortalHtmlText -Value (Get-ReportActionTitle -ActionCode $r['action_code'])) + '</b>' + $(if ($target) { ", $target" }) + '</p>')
+        if ($Decision -eq 'approve') {
+            [void]$sb.Append('<p>' + (Get-PortalTimingHtml -MustWait $r['must_wait'] -NextWindowUtc $r['next_window_utc']) + ' ' + (Get-PortalHtmlText -Value (Get-ReportActionUndo -ActionCode $r['action_code'])) + '</p>' +
+                (Get-PortalFactsHtml -Json $r['context_json'], $r['params_json']))
+        }
+        [void]$sb.Append('</div>')
+    }
+    [void]$sb.Append('<form method="post" action="/approvals/many">' + $fields + "<input type=`"hidden`" name=`"decision`" value=`"$Decision`"><input type=`"hidden`" name=`"confirm`" value=`"1`">" +
+        '<input type="hidden" name="nonce" value="' + (Get-PortalHtmlText -Value $Nonce) + '">' +
+        $(if ($Decision -eq 'deny') { '<label class="f" for="note">Reason (optional)</label><textarea id="note" name="note" maxlength="1000"></textarea><p class="hint">Kept with each change, so others know why.</p>' }) +
+        "<p><button type=`"submit`" class=`"confirm`">Confirm $label</button></p></form><p class=`"cancel`"><a href=`"/changes`">Cancel, back to changes</a></p>")
+    return Get-PortalPageShell -Title "Confirm $label" -BodyHtml $sb.ToString() -NavHtml $NavHtml
 }
 
 function ConvertTo-aDBAPortalResultPage {
@@ -679,4 +742,4 @@ function ConvertTo-aDBAPortalMessagePage {
 Export-ModuleMember -Function ConvertFrom-aDBAPortalForm, New-aDBAPortalNonce, Test-aDBAPortalNonce, Invoke-aDBAPortalQuery,
     Get-aDBAPortalPendingApprovals, Get-aDBAPortalApproval, ConvertTo-aDBAPortalSignInPage, ConvertTo-aDBAPortalConfirmPage,
     ConvertTo-aDBAPortalResultPage, ConvertTo-aDBAPortalMessagePage, Get-PortalPageShell, Get-aDBAPortalCss, Get-PortalTimingHtml,
-    Get-PortalUtcText, Get-PortalFactsHtml, Get-PortalHtmlText, Get-PortalPriorRunsHtml
+    Get-PortalUtcText, Get-PortalFactsHtml, Get-PortalRowsHtml, ConvertTo-aDBAPortalConfirmManyPage, Get-PortalHtmlText, Get-PortalPriorRunsHtml
