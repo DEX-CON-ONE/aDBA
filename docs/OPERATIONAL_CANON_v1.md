@@ -12,6 +12,7 @@ Legend — Sev: I=Info W=Warning C=Critical E=Emergency · Adaptive: ✅ baselin
 |---|-------|---------|---------------|---------------------|-----|----------|
 | A1 | Instance up / responsive | Service down, login storms | heartbeat, `sys.dm_os_sys_info` | n/a / unreachable | E | ⛳ |
 | A2 | DB state | Not ONLINE, suspect, RO unexpected | `sys.databases.state_desc` | — / not ONLINE | C | ⛳ |
+| A3 | Crash dumps | SQL Server is crashing | dump files in the error log folder | ≥1 / ≥3 in 7 days | C | ⛳ |
 | B1 | Full backup age | Recoverability gap | `msdb..backupset` | >25h / >49h | C | ⛳ |
 | B2 | Log backup age (FULL recovery) | Log chain / log growth risk | `msdb..backupset` | >2h / >4h | C | ⛳ |
 | B3 | Backup verifiable | Untested/failed backups | RESTORE VERIFYONLY / Ola log | any fail | C | ⛳ |
@@ -20,6 +21,7 @@ Legend — Sev: I=Info W=Warning C=Critical E=Emergency · Adaptive: ✅ baselin
 | D1 | Data/log free space | Out-of-space outage | `sys.dm_db_file_space_usage`, file size | <20% / <10% | C | ✅ |
 | D2 | Disk/volume free | Volume full | DMV (`dm_os_volume_stats`) / Azure Monitor on MI | <15% / <7% | C | ✅ |
 | D3 | tempdb pressure | Contention / runaway | tempdb usage, waits | baseline dev | W | ✅ |
+| D4 | Crash dump space | Dumps fill the disk | same files, total size | >5 GB / >20 GB | W | ⛳ |
 | E1 | Wait-stat regression | Emerging perf problem | `dm_os_wait_stats` vs baseline | baseline dev | W | ✅ |
 | E2 | Plan regression / bad plans | Query slowdowns | query/procedure stats | baseline dev | W | ✅ |
 | E3 | PLE / memory pressure | Memory starvation | perf counters | baseline (not the 300 myth) | W | ✅ |
@@ -51,8 +53,9 @@ Legend — Sev: I=Info W=Warning C=Critical E=Emergency · Adaptive: ✅ baselin
 | Idempotent maint job failed (G1) | Retry once | **SAFE-AUTO** | idempotent only | n/a |
 | Confirmed lead blocker (F1) | **Kill the blocker** | **SAFE-AUTO (guarded)** *(on by default)* | app-allowlist + small-rollback + victim-count guards; fail any guard → APPROVAL | session-level |
 | Index fragmentation (J2) | Rebuild/reorg | **APPROVAL** | window; size/log impact | re-runnable |
-| Out of space (D1/D2) | Grow file | **APPROVAL** | disk headroom check | shrink = separate approval |
+| Data or log file nearly full (D1) | Grow file | **APPROVAL** | disk headroom check; never offered for a full volume (D2) | shrink = separate approval |
 | Config drift (H1) | Change `sp_configure`/DB option | **APPROVAL** | capture prior value | yes (prior value stored) |
+| Old crash dumps (D4) | Delete dumps over 7 days old, keep the newest two | **APPROVAL** | only SQL Server's own dump files | no |
 | Runaway session | Kill session (non-blocker) | **APPROVAL** | — | session-level |
 | Corruption (C2) | Repair | **APPROVAL + ALWAYS pages a human** | never auto-repair | — |
 | Any DDL / AG failover / shrink | — | **APPROVAL** | — | varies |
@@ -78,6 +81,6 @@ Checks marked ✅ compute a **dynamic threshold per instance** from rolling base
 
 1. **Automatic fixes.** The SAFE-AUTO set above is on by default, including the guarded kill-blocker. Install with `-DetectionOnly` to watch without fixing, or move a single action to APPROVAL in `adba.action_catalog`.
 2. **Thresholds.** Static values and adaptive sensitivity are configuration data. Change them per check with `scripts/Set-aDBAConfig.ps1`.
-3. **Config drift (H1)** only detects. It has no automatic fix.
+3. **Config drift (H1)** asks for approval, then makes the change in the next maintenance window. It is never automatic.
 4. **Maintenance window.** One window ships, `Default nightly`, 01:00 to 05:00 every day in the server's local time. Automatic backups, CHECKDB, statistics updates and the other window-gated actions wait for it. Edit `adba.maintenance_window` to match your own quiet hours.
 5. **Severity and routing** live in `adba.check_meta` and `adba.notification_route`.

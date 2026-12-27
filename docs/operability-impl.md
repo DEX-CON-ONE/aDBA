@@ -92,9 +92,21 @@ It:
 | J1 | `update_statistics` | worst `modification_counter` user object: `database_name/schema_name/object_name` |
 | J2 | `index_rebuild` | worst-fragmented index (`page_count>1000`): `database/schema/object/index` |
 | B1/B2 | `run_backup` | most-overdue database that is itself past the check's warning age: `database_name`, `backup_type` (`FULL` for B1, `LOG` for B2) |
-| C1 | `run_checkdb` | most-overdue CHECKDB DB: `database_name` |
+| C1 | `run_checkdb` | most-overdue CHECKDB database that is itself past the check's warning age: `database_name` |
 | D1 | `grow_file` | file nearest full: `database_name/file_name/new_size_mb` (+25%, grow-only) |
-| G1 | `retry_job` | most-recent failed job (24h): `job_name` |
+| G1 | `retry_job` | job whose last run failed, if it is aDBA's own or listed in `retry_job_names`: `job_name` |
+
+**Run ahead of the deadline (B1 and C1).** Both wait for a maintenance window. Acting only once the
+limit had passed would make each nightly backup later than the last, until one fell due after the
+window closed and a night was missed. So while a window is open, a database that would pass the
+limit before the *next* window opens is dealt with now, if it is already past half the limit. A
+deferral recorded while no window was open stops holding a fix back once a window opens.
+
+**After a fix.** Its check is marked due, so the next cycle shows the result.
+
+**Unanswered approvals.** Each run first calls `adba.usp_approval_expire`. A request nobody answered
+before `expires_utc` becomes `expired`, and its incident closes. If the problem is still there, a new
+request is raised with current facts.
 
 **Fail-safe:** when a context cannot resolve a live target (e.g. an F1 breach but no live
 blocker on the instance) the bridge builds no context and does **not** dispatch — it never acts

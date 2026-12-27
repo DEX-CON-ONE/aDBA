@@ -200,9 +200,17 @@ Prerequisite for backups: `run_backup` needs `adba.config` key `backup_destinati
 The installer auto-probes the instance default backup path; verify it (step 5) or set
 it explicitly before relying on auto-backup.
 
+A failed Agent job is started again only if that is safe: aDBA's own jobs are, and so is any job
+you name. Name only jobs that can run twice without harm, for example not a data load:
+
+```sql
+UPDATE adba.config SET config_value = N'Index maintenance;Purge old rows' WHERE config_key = N'retry_job_names';
+```
+
 What it does with backups:
 
-- An overdue **full** backup (B1) gets a `COPY_ONLY` full. An overdue **log** backup (B2)
+- A **full** backup (B1) that is overdue, or would be before the next maintenance window, gets a
+  `COPY_ONLY` full. An overdue **log** backup (B2)
   gets a normal log backup, preceded by one normal full if the database has no log chain yet.
   aDBA's log backups become part of the chain, so a point-in-time restore needs them too.
   If another tool owns log backups on this server, let that tool fix a B2 alert instead.

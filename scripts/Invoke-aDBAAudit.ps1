@@ -799,7 +799,7 @@ function Get-AuditCheckCatalog {
         [pscustomobject]@{
             Id = 'D2'; Name = 'Volume free space'; Domain = 'Space'; Severity = 'Critical'
             Platforms = @('Box', 'MI'); MinVersion = 0; Mode = 'Static'; CanonRef = 'D2'
-            ActionCode = 'grow_file'; ActionTier = $approval
+            ActionCode = ''; ActionTier = ''
             FixPriority = 25
             WhyItMatters = 'When the volume fills, every database with a file on it stops at once - autogrowth cannot save you. Canon thresholds: warn under 15% free, critical under 7% free.'
             NaReason = 'Azure SQL Database storage is managed by the platform - n/a.'
@@ -887,7 +887,7 @@ function Get-AuditCheckCatalog {
         [pscustomobject]@{
             Id = 'H1'; Name = 'Configuration drift'; Domain = 'Configuration'; Severity = 'Warning'
             Platforms = @('Box', 'MI', 'AzureDb'); MinVersion = 0; Mode = 'Static'; CanonRef = 'H1'
-            ActionCode = ''; ActionTier = ''
+            ActionCode = 'fix_config_drift'; ActionTier = $approval
             FixPriority = 62
             WhyItMatters = 'Defaults that made sense in 2005 (MAXDOP 0, cost threshold 5, unlimited max memory, one tempdb file) hurt on modern hardware. Auto-shrink actively damages performance. Each item here is a known, well-documented best practice.'
             NaReason = ''

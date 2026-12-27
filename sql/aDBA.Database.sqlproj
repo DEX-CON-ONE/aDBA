@@ -28,6 +28,7 @@
       READ_COMMITTED_SNAPSHOT = ON
       ALLOW_SNAPSHOT_ISOLATION = ON
       RECOVERY = SIMPLE
+      PAGE_VERIFY = CHECKSUM (the project default is NONE)
       ENABLE_BROKER (Service Broker)
       TRUSTWORTHY = OFF (no CLR / no UNSAFE assembly)
   -->
@@ -35,6 +36,7 @@
     <ReadCommittedSnapshot>True</ReadCommittedSnapshot>
     <AllowSnapshotIsolation>True</AllowSnapshotIsolation>
     <Recovery>SIMPLE</Recovery>
+    <PageVerify>CHECKSUM</PageVerify>
     <ServiceBrokerOption>EnableBroker</ServiceBrokerOption>
     <Trustworthy>False</Trustworthy>
   </PropertyGroup>

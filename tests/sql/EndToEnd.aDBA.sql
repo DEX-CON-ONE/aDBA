@@ -215,6 +215,210 @@ EXEC #expect @ok, N'the newest good full is never removed, however old it is';
 EXEC #reset;
 GO
 ----------------------------------------------------------------------------------------------
+-- Staying healthy: work is done before the limit is passed, once, and what needs a person is asked for.
+----------------------------------------------------------------------------------------------
+DECLARE @s VARCHAR (50), @ok BIT, @err INT, @n INT, @before NVARCHAR (MAX), @after NVARCHAR (MAX), @r NVARCHAR (MAX), @gb DECIMAL (28, 5), @gb2 DECIMAL (28, 5);
+DECLARE @b1 BIGINT = (SELECT check_id FROM adba.check_meta WHERE canon_ref = 'B1'), @c1 BIGINT = (SELECT check_id FROM adba.check_meta WHERE canon_ref = 'C1');
+EXEC #reset;
+UPDATE dbo.sqlwatch_meta_check SET last_check_status = NULL;
+UPDATE adba.config SET config_value = N'60' WHERE config_key = N'remediation_reopen_after_minutes';
+DELETE FROM adba.remediation_audit WHERE action_code IN (N'run_backup', N'run_checkdb');
+DECLARE @self SYSNAME = DB_NAME();
+EXEC adba.usp_run_backup @self, N'FULL';
+CREATE DATABASE aDBA_e2e_ahead;  ALTER DATABASE aDBA_e2e_ahead SET RECOVERY SIMPLE;
+CREATE DATABASE aDBA_e2e_recent; ALTER DATABASE aDBA_e2e_recent SET RECOVERY SIMPLE;
+EXEC adba.usp_run_backup N'aDBA_e2e_ahead', N'FULL';
+EXEC adba.usp_run_backup N'aDBA_e2e_recent', N'FULL';
+UPDATE msdb.dbo.backupset SET backup_start_date = DATEADD(HOUR, -x.h, backup_start_date), backup_finish_date = DATEADD(HOUR, -x.h, backup_finish_date)
+FROM msdb.dbo.backupset b JOIN (VALUES (N'aDBA_e2e_ahead', 23), (N'aDBA_e2e_recent', 6)) x(db, h) ON x.db = b.database_name;
+EXEC #check 'B1', @s OUTPUT;
+SET @ok = IIF(@s = 'OK', 1, 0);
+EXEC #expect @ok, N'a 23 hour old backup is still inside the 25 hour limit (B1)';
+EXEC adba.usp_process_remediations @at_local = '2026-06-29 12:00:00';
+SET @ok = IIF(NOT EXISTS (SELECT 1 FROM adba.remediation_audit WHERE action_code = N'run_backup'), 1, 0);
+EXEC #expect @ok, N'outside a window a healthy database is left alone';
+EXEC #cycle; EXEC #cycle;
+SET @ok = IIF(dbo.e2e_backups(N'aDBA_e2e_ahead', 'D') = 2 AND dbo.e2e_backups(N'aDBA_e2e_recent', 'D') = 1, 1, 0);
+EXEC #expect @ok, N'a backup that would pass the limit before the next window is taken now, once; a recent one is not';
+
+-- Asked for just before the window opens, and put off: it must run when the window opens.
+UPDATE msdb.dbo.backupset SET backup_start_date = DATEADD(HOUR, -30, backup_start_date), backup_finish_date = DATEADD(HOUR, -30, backup_finish_date)
+WHERE database_name = N'aDBA_e2e_ahead';
+DELETE FROM adba.remediation_audit WHERE action_code = N'run_backup';
+EXEC #check 'B1', @s OUTPUT;
+-- Deferrals are stamped with the real time, so the real window is closed for this case.
+UPDATE adba.maintenance_window SET days_of_week = POWER(2, DATEPART(WEEKDAY, DATEADD(DAY, 2, SYSDATETIME())) - 1) WHERE name = N'Default nightly';
+EXEC adba.usp_process_remediations;
+SET @ok = IIF(@s <> 'OK' AND (SELECT COUNT(*) FROM adba.remediation_audit WHERE action_code = N'run_backup' AND outcome = N'deferred') = 1, 1, 0);
+EXEC #expect @ok, N'an overdue backup is put off while no window is open';
+EXEC adba.usp_process_remediations;
+SET @ok = IIF((SELECT COUNT(*) FROM adba.remediation_audit WHERE action_code = N'run_backup' AND outcome = N'deferred') = 1, 1, 0);
+EXEC #expect @ok, N'it is not put off again at every run';
+DECLARE @open DATETIME2 (0) = (SELECT DATEADD(MINUTE, DATEDIFF(MINUTE, SYSUTCDATETIME(), SYSDATETIME()) + 60, next_open_utc)
+                               FROM adba.ufn_window_resolve(SYSDATETIME(), NULL, N'instance'));
+EXEC adba.usp_process_remediations @at_local = @open;
+EXEC adba.usp_remediation_worker @at_local = @open;
+SET @ok = IIF(dbo.e2e_backups(N'aDBA_e2e_ahead', 'D') = 3, 1, 0);
+EXEC #expect @ok, N'and it runs as soon as the window opens';
+UPDATE adba.maintenance_window SET days_of_week = 127 WHERE name = N'Default nightly';
+
+-- CHECKDB: the check result stays as it was all night, but each database is checked once.
+UPDATE dbo.sqlwatch_meta_check SET last_check_status = NULL;
+UPDATE dbo.sqlwatch_meta_check SET last_check_status = 'WARNING', last_check_value = 8 WHERE check_id = @c1;
+UPDATE adba.config SET config_value = N'0' WHERE config_key = N'remediation_reopen_after_minutes';
+EXEC #cycle; EXEC #cycle; EXEC #cycle; EXEC #cycle; EXEC #cycle; EXEC #cycle;
+SELECT @n = COUNT(*) FROM adba.remediation_audit WHERE action_code = N'run_checkdb' AND after_snapshot IS NOT NULL AND outcome = N'success';
+SET @ok = IIF(@n = 3 AND NOT EXISTS (SELECT 1 FROM sys.databases WHERE database_id > 4
+                                     AND CONVERT(DATETIME, DATABASEPROPERTYEX(name, 'LastGoodCheckDbTime')) < DATEADD(DAY, -1, GETDATE())), 1, 0);
+EXEC #expect @ok, N'every overdue database gets one CHECKDB, and none is repeated';
+UPDATE adba.config SET config_value = N'60' WHERE config_key = N'remediation_reopen_after_minutes';
+UPDATE dbo.sqlwatch_meta_check SET last_check_status = NULL;
+
+---------------------------------------------------------------- failed jobs
+DECLARE @job SYSNAME, @jid UNIQUEIDENTIFIER;
+DECLARE jobs CURSOR LOCAL STATIC FOR SELECT v FROM (VALUES (N'aDBA_e2e load'), (N'aDBA_e2e named'), (N'aDBA - e2e own')) x(v);
+OPEN jobs;
+FETCH NEXT FROM jobs INTO @job;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE name = @job) EXEC msdb.dbo.sp_delete_job @job_name = @job;
+    SET @jid = NULL;
+    EXEC msdb.dbo.sp_add_job @job_name = @job, @job_id = @jid OUTPUT;
+    INSERT INTO msdb.dbo.sysjobhistory (job_id, step_id, step_name, sql_message_id, sql_severity, message, run_status, run_date, run_time,
+                                        run_duration, operator_id_emailed, operator_id_netsent, operator_id_paged, retries_attempted, server)
+    VALUES (@jid, 0, N'(Job outcome)', 0, 0, N'e2e', 0, CONVERT(INT, CONVERT(CHAR (8), GETDATE(), 112)), CONVERT(INT, REPLACE(CONVERT(CHAR (8), GETDATE(), 108), ':', '')), 0, 0, 0, 0, 0, @@SERVERNAME);
+    FETCH NEXT FROM jobs INTO @job;
+END;
+CLOSE jobs; DEALLOCATE jobs;
+UPDATE adba.config SET config_value = N'other job; aDBA_e2e named' WHERE config_key = N'retry_job_names';
+UPDATE adba.config SET config_value = N'0' WHERE config_key = N'remediation_reopen_after_minutes';
+DELETE FROM adba.remediation_audit WHERE action_code = N'retry_job';
+EXEC #check 'G1', @s OUTPUT;
+EXEC adba.usp_process_remediations; EXEC adba.usp_process_remediations; EXEC adba.usp_process_remediations; EXEC adba.usp_process_remediations;
+SELECT @r = STRING_AGG(trigger_ref, N', ') WITHIN GROUP (ORDER BY trigger_ref) FROM adba.remediation_audit WHERE action_code = N'retry_job' AND trigger_ref LIKE N'%e2e%';
+SET @ok = IIF(@s <> 'OK' AND @r = N'chk:G1:aDBA - e2e own, chk:G1:aDBA_e2e named', 1, 0);
+EXEC #expect @ok, N'only aDBA''s own jobs and named jobs are retried, once each; a data load is left alone';
+INSERT INTO msdb.dbo.sysjobhistory (job_id, step_id, step_name, sql_message_id, sql_severity, message, run_status, run_date, run_time,
+                                    run_duration, operator_id_emailed, operator_id_netsent, operator_id_paged, retries_attempted, server)
+SELECT job_id, 0, N'(Job outcome)', 0, 0, N'e2e', 1, CONVERT(INT, CONVERT(CHAR (8), GETDATE(), 112)), CONVERT(INT, REPLACE(CONVERT(CHAR (8), GETDATE(), 108), ':', '')), 0, 0, 0, 0, 0, @@SERVERNAME
+FROM msdb.dbo.sysjobs WHERE name LIKE N'aDBA[_]e2e %' OR name = N'aDBA - e2e own';
+EXEC #check 'G1', @s OUTPUT;
+SET @ok = IIF(@s = 'OK', 1, 0);
+EXEC #expect @ok, N'the job alert clears once the jobs have run without failing';
+EXEC msdb.dbo.sp_delete_job @job_name = N'aDBA_e2e load'; EXEC msdb.dbo.sp_delete_job @job_name = N'aDBA_e2e named'; EXEC msdb.dbo.sp_delete_job @job_name = N'aDBA - e2e own';
+DELETE FROM dbo.sqlwatch_meta_action_queue;
+UPDATE adba.config SET config_value = N'' WHERE config_key = N'retry_job_names';
+UPDATE adba.config SET config_value = N'60' WHERE config_key = N'remediation_reopen_after_minutes';
+UPDATE dbo.sqlwatch_meta_check SET last_check_status = NULL;
+
+---------------------------------------------------------------- H1 asks, then fixes
+DECLARE @adv INT, @dop INT, @ctp INT, @remote INT;
+SELECT @adv = MAX(IIF(name = N'show advanced options', CONVERT(INT, value_in_use), 0)), @dop = MAX(IIF(name = N'max degree of parallelism', CONVERT(INT, value_in_use), 0)),
+       @ctp = MAX(IIF(name = N'cost threshold for parallelism', CONVERT(INT, value_in_use), 0)), @remote = MAX(IIF(name = N'remote login timeout (s)', CONVERT(INT, value_in_use), 0))
+FROM sys.configurations;
+EXEC sys.sp_configure N'show advanced options', 1; RECONFIGURE;
+EXEC sys.sp_configure N'max degree of parallelism', 0; EXEC sys.sp_configure N'cost threshold for parallelism', 5; RECONFIGURE;
+EXEC sys.sp_configure N'show advanced options', 0; RECONFIGURE;
+ALTER DATABASE aDBA_e2e_ahead SET AUTO_SHRINK ON;
+ALTER DATABASE aDBA_e2e_recent SET PAGE_VERIFY NONE;
+EXEC #check 'H1', @s OUTPUT;
+SET @ok = IIF(@s = 'CRITICAL', 1, 0);
+EXEC #expect @ok, N'four settings away from best practice raise H1';
+DELETE FROM adba.approval WHERE action_code = N'fix_config_drift';
+EXEC #cycle; EXEC #cycle;
+SET @ok = IIF((SELECT COUNT(*) FROM adba.approval WHERE action_code = N'fix_config_drift' AND status = N'pending') = 1
+              AND EXISTS (SELECT 1 FROM sys.configurations WHERE name = N'max degree of parallelism' AND CONVERT(INT, value_in_use) = 0), 1, 0);
+EXEC #expect @ok, N'H1 asks once for approval and changes nothing by itself';
+UPDATE adba.approval SET expires_utc = DATEADD(MINUTE, -1, SYSUTCDATETIME()) WHERE action_code = N'fix_config_drift';
+EXEC #cycle;
+SET @ok = IIF((SELECT COUNT(*) FROM adba.approval WHERE action_code = N'fix_config_drift' AND status = N'expired') = 1
+              AND (SELECT COUNT(*) FROM adba.approval WHERE action_code = N'fix_config_drift' AND status = N'pending') = 1, 1, 0);
+EXEC #expect @ok, N'a request nobody answered expires and is raised again';
+
+EXEC adba.usp_fix_config_drift @plan_only = 1, @before = @before OUTPUT, @after = @after OUTPUT;
+SET @ok = IIF((SELECT COUNT(*) FROM OPENJSON(@before)) = 4 AND EXISTS (SELECT 1 FROM sys.configurations WHERE name = N'cost threshold for parallelism' AND CONVERT(INT, value_in_use) = 5), 1, 0);
+EXEC #expect @ok, N'the plan lists the four settings and changes none';
+EXEC sys.sp_configure N'remote login timeout (s)', 77;   -- pending: not applied yet
+SET @err = 0;
+BEGIN TRY EXEC adba.usp_fix_config_drift; END TRY BEGIN CATCH SET @err = ERROR_NUMBER(); END CATCH;
+SET @ok = IIF(@err = 50024 AND EXISTS (SELECT 1 FROM sys.databases WHERE name = N'aDBA_e2e_ahead' AND is_auto_shrink_on = 1), 1, 0);
+EXEC #expect @ok, N'somebody else''s unapplied server setting is never applied by this fix';
+EXEC sys.sp_configure N'remote login timeout (s)', @remote; RECONFIGURE;
+
+DECLARE @h VARBINARY (32) = HASHBYTES('SHA2_256', N'e2e-drift'), @res NVARCHAR (24), @apid BIGINT;
+UPDATE adba.approval SET token_hash = @h WHERE action_code = N'fix_config_drift' AND status = N'pending';
+EXEC adba.usp_approval_decide @h, N'approve', N'e2e', @res OUTPUT, @apid OUTPUT;
+EXEC adba.usp_remediation_worker @at_local = '2026-06-29 03:00:00';
+EXEC adba.usp_process_remediations;
+SET @ok = IIF((SELECT last_check_date FROM dbo.sqlwatch_meta_check WHERE check_id = (SELECT check_id FROM adba.check_meta WHERE canon_ref = 'H1')) IS NULL, 1, 0);
+EXEC #expect @ok, N'a finished fix makes its check due again at once';
+EXEC #check 'H1', @s OUTPUT;
+SET @ok = IIF(@s = 'OK' AND EXISTS (SELECT 1 FROM adba.remediation_audit WHERE action_code = N'fix_config_drift' AND outcome = N'success'
+                                    AND before_snapshot LIKE N'%AUTO_SHRINK%' AND after_snapshot LIKE N'%CHECKSUM%')
+              AND EXISTS (SELECT 1 FROM sys.configurations WHERE name = N'show advanced options' AND CONVERT(INT, value_in_use) = 0), 1, 0);
+EXEC #expect @ok, N'once approved it is applied, the old values are recorded, and H1 clears';
+EXEC sys.sp_configure N'show advanced options', 1; RECONFIGURE;
+EXEC sys.sp_configure N'max degree of parallelism', @dop; EXEC sys.sp_configure N'cost threshold for parallelism', @ctp; RECONFIGURE;
+EXEC sys.sp_configure N'show advanced options', @adv; RECONFIGURE;
+
+---------------------------------------------------------------- crash dumps
+-- A small backup stands in for a dump: only the name and place decide what counts.
+DECLARE @log NVARCHAR (260) = CONVERT(NVARCHAR (260), SERVERPROPERTY('ErrorLogFileName')), @f NVARCHAR (400), @i INT = 0;
+DECLARE @logdir NVARCHAR (260) = LEFT(@log, LEN(@log) - CHARINDEX(IIF(@log LIKE N'%/%', N'/', N'\'), REVERSE(@log)) + 1);
+EXEC adba.usp_crash_dumps @recent_count = @n OUTPUT, @total_gb = @gb OUTPUT;
+WHILE @i < 3
+BEGIN
+    SET @i += 1;
+    SET @f = CONCAT(@logdir, N'SQLDump900', @i, N'.mdmp');
+    BACKUP DATABASE aDBA_e2e_recent TO DISK = @f WITH INIT, COPY_ONLY;
+    SET @f = CONCAT(@logdir, N'SQLDump900', @i, N'.txt');   -- one dump has several files
+    BACKUP DATABASE aDBA_e2e_recent TO DISK = @f WITH INIT, COPY_ONLY;
+    WAITFOR DELAY '00:00:01.100';
+END;
+SET @f = @logdir + N'SQLDump_notes.bak';
+BACKUP DATABASE aDBA_e2e_recent TO DISK = @f WITH INIT, COPY_ONLY;
+DECLARE @n2 INT;
+EXEC adba.usp_crash_dumps @recent_count = @n2 OUTPUT, @total_gb = @gb2 OUTPUT;
+SET @ok = IIF(@n2 = @n + 3 AND @gb2 > @gb, 1, 0);
+EXEC #expect @ok, N'new crash dumps are counted, and a file with a similar name is not';
+EXEC #check 'A3', @s OUTPUT;
+SET @ok = IIF(@s = 'CRITICAL', 1, 0);
+EXEC #expect @ok, N'three crash dumps in a week are CRITICAL (A3)';
+EXEC adba.usp_crash_dumps @remove = 1, @recent_count = @n OUTPUT, @result = @r OUTPUT;
+SET @ok = IIF((SELECT file_exists FROM sys.dm_os_file_exists(@logdir + N'SQLDump9001.mdmp')) = 1, 1, 0);
+EXEC #expect @ok, N'the clean-up never removes a dump from the last week';
+EXEC adba.usp_crash_dumps @remove = 1, @keep_days = 0, @keep_newest = 2, @result = @r OUTPUT;
+PRINT @r;
+SELECT @ok = IIF((SELECT file_exists FROM sys.dm_os_file_exists(@logdir + N'SQLDump9001.mdmp')) = 0
+             AND (SELECT file_exists FROM sys.dm_os_file_exists(@logdir + N'SQLDump9002.mdmp')) = 1
+             AND (SELECT file_exists FROM sys.dm_os_file_exists(@logdir + N'SQLDump9003.mdmp')) = 1
+             AND (SELECT file_exists FROM sys.dm_os_file_exists(@f)) = 1
+             AND (SELECT file_exists FROM sys.dm_os_file_exists(@log)) = 1, 1, 0);
+EXEC #expect @ok, N'the clean-up removes the oldest dump, keeps the newest two, and touches nothing else';
+SET @f = @logdir + N'SQLDump9002.*'; EXEC master.sys.xp_delete_files @f;
+SET @f = @logdir + N'SQLDump9003.*'; EXEC master.sys.xp_delete_files @f;
+EXEC adba.usp_crash_dumps @recent_count = @n OUTPUT;
+SET @i = 0;
+WHILE @i < 2 AND @log LIKE N'%/%'   -- Linux: the parts of one crash also count as one dump
+BEGIN
+    SET @i += 1;
+    SET @f = @logdir + N'core.sqlservr.01_01_2026_00_00_00.99' + IIF(@i = 1, N'.json', N'.txt');
+    BACKUP DATABASE aDBA_e2e_recent TO DISK = @f WITH INIT, COPY_ONLY;
+END;
+EXEC adba.usp_crash_dumps @recent_count = @n2 OUTPUT;
+SET @ok = IIF(@n2 = @n + IIF(@log LIKE N'%/%', 1, 0), 1, 0);
+EXEC #expect @ok, N'the files of one crash count as one dump';
+IF @log LIKE N'%/%'
+BEGIN
+    SET @f = @logdir + N'core.sqlservr.01_01_2026_00_00_00.99.*'; EXEC master.sys.xp_delete_files @f;
+END;
+SET @f = @logdir + N'SQLDump_notes.bak'; EXEC master.sys.xp_delete_files @f;
+UPDATE dbo.sqlwatch_meta_check SET last_check_status = NULL;
+DELETE FROM adba.approval WHERE action_code = N'fix_config_drift';
+DELETE FROM dbo.sqlwatch_meta_action_queue;
+EXEC #reset;
+GO
+----------------------------------------------------------------------------------------------
 -- Baselines: every metric collects, a young or steady baseline is silent, a real change alerts.
 ----------------------------------------------------------------------------------------------
 DECLARE @ok BIT, @out DECIMAL (28, 5), @inst VARCHAR (32) = CONVERT(VARCHAR (32), SERVERPROPERTY('ServerName')), @names NVARCHAR (MAX);

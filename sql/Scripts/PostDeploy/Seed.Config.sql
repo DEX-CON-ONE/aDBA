@@ -24,6 +24,7 @@ USING (VALUES
         (N'notify_mode',                     N'local',        N'string', N'Notification routing mode: local | central (ARCHITECTURE §6).',      0),
         -- Remediation engine cadence (breach -> dispatch bridge + worker drain). Operator-tunable.
         (N'remediation_reopen_after_minutes',N'60',           N'int',    N'How long a SAFE_AUTO dispatch counts as still-open for idempotency (adba.usp_process_remediations).', 0),
+        (N'retry_job_names',                 N'',             N'string', N'Agent jobs that are safe to start again after a failure, separated by ; . aDBA''s own jobs always are. Name only jobs that can run twice without harm.', 0),
         (N'approved_action_max_wait_days',   N'8',            N'int',    N'Days an approved fix may wait for its maintenance window before it is closed unrun (adba.usp_remediation_worker).', 0),
         -- Detect->notify alert bridge (canon §3). Window in which a same-cycle remediation_audit
         -- outcome modulates the alert tier, and the window an unchanged alert self-suppresses.

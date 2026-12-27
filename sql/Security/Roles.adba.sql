@@ -46,6 +46,10 @@ GRANT EXECUTE ON [adba].[usp_record_availability] TO [adba_service];
 GO
 GRANT EXECUTE ON [adba].[usp_metric_check] TO [adba_service];
 GO
+GRANT EXECUTE ON [adba].[usp_network_encryption] TO [adba_service];
+GO
+GRANT EXECUTE ON [adba].[usp_crash_dumps] TO [adba_service];
+GO
 GRANT EXECUTE ON [adba].[usp_collect_metric_samples] TO [adba_service];
 GO
 GRANT EXECUTE ON [adba].[usp_process_remediations] TO [adba_service];
