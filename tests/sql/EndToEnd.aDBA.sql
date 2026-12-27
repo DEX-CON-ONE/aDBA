@@ -271,6 +271,7 @@ UPDATE adba.maintenance_window SET days_of_week = 127 WHERE name = N'Default nig
 -- CHECKDB: the check result stays as it was all night, but each database is checked once.
 UPDATE dbo.sqlwatch_meta_check SET last_check_status = NULL;
 UPDATE dbo.sqlwatch_meta_check SET last_check_status = 'WARNING', last_check_value = 8 WHERE check_id = @c1;
+UPDATE dbo.sqlwatch_config_check SET check_enabled = 1;   -- #check left only one on, and a check that is off is not acted on
 UPDATE adba.config SET config_value = N'0' WHERE config_key = N'remediation_reopen_after_minutes';
 EXEC #cycle; EXEC #cycle; EXEC #cycle; EXEC #cycle; EXEC #cycle; EXEC #cycle;
 SELECT @n = COUNT(*) FROM adba.remediation_audit WHERE action_code = N'run_checkdb' AND after_snapshot IS NOT NULL AND outcome = N'success';
