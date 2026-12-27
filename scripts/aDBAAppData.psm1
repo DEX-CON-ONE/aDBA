@@ -208,7 +208,7 @@ SELECT TOP (500) x.* FROM
     WHERE ra.started_utc >= DATEADD(DAY, -@days, SYSUTCDATETIME())
     UNION ALL
     SELECT a.decided_utc, N'decision', a.action_code, cr.trigger_ref, cr.change_id,
-           CASE WHEN a.status = N'rejected' THEN N'denied' ELSE N'approved' END, a.approver, cr.closed_note, NULL, NULL
+           CASE WHEN a.status = N'rejected' THEN N'denied' ELSE N'approved' END, a.approver, CASE WHEN a.status = N'rejected' THEN cr.closed_note END, NULL, NULL
     FROM adba.approval a
     LEFT JOIN adba.change_request cr ON cr.approval_id = a.approval_id
     WHERE a.decided_utc >= DATEADD(DAY, -@days, SYSUTCDATETIME()) AND a.status IN (N'consumed', N'approved', N'rejected')
@@ -290,6 +290,7 @@ function Get-aDBAAppChanges {
 function Get-aDBAAppChange {
     <# One change and its timeline. Change is $null when there is none with that id. #>
     [CmdletBinding()]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'ChangeId', Justification = 'Used inside the script block.')]
     param([Parameter(Mandatory = $true)][string]$ConnectionString, [Parameter(Mandatory = $true)][long]$ChangeId)
     return Invoke-WithConnection -ConnectionString $ConnectionString -Script {
         param($c)
@@ -313,6 +314,8 @@ function Get-aDBAAppDatabase {
 
 function Get-aDBAAppActivity {
     [CmdletBinding()]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Days', Justification = 'Used inside the script block.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Kind', Justification = 'Used inside the script block.')]
     param([Parameter(Mandatory = $true)][string]$ConnectionString, [int]$Days = 7, [ValidateSet('all', 'fix', 'setting')][string]$Kind = 'all')
     return Invoke-WithConnection -ConnectionString $ConnectionString -Script {
         param($c)
@@ -335,6 +338,7 @@ function Get-aDBAAppSettings {
 function Get-aDBAAppCheck {
     <# The check behind a finding, for the accept-risk page; no rows when there is none. #>
     [CmdletBinding()]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'CheckId', Justification = 'Used inside the script block.')]
     param([Parameter(Mandatory = $true)][string]$ConnectionString, [Parameter(Mandatory = $true)][long]$CheckId)
     return Invoke-WithConnection -ConnectionString $ConnectionString -Script {
         param($c)

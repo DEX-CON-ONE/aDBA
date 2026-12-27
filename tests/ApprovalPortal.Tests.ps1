@@ -121,7 +121,8 @@ Describe 'Nonce lifecycle' {
     }
     It 'one session opening many forms does not use up another one''s' {
         $mine = New-aDBAPortalNonce -Context 'me'
-        1..60 | ForEach-Object { $last = New-aDBAPortalNonce -Context 'busy' }
+        1..59 | ForEach-Object { [void](New-aDBAPortalNonce -Context 'busy') }
+        $last = New-aDBAPortalNonce -Context 'busy'
         $busy = & (Get-Module aDBAApprovalPortal) { @($script:NonceStore.Keys | Where-Object { $_ -like 'busy|*' }).Count }
         $busy | Should Be 50
         (Test-aDBAPortalNonce -Nonce $mine -Context 'me') | Should Be $true

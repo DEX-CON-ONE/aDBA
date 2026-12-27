@@ -181,6 +181,12 @@ test.describe('deciding', () => {
     await expect(page.getByRole('status')).toContainText('cancelled');
     await expect(page.locator('.lede')).toContainText('Cancelled');
     await expect(page.locator('body')).toContainText('Not needed any more');
+
+    // The reason belongs to the cancellation, not to the approval before it.
+    await page.goto('/activity');
+    const rows = page.getByRole('row').filter({ hasText: 'T-window' });
+    await expect(rows.filter({ hasText: 'cancelled before it started' }).first()).toContainText('Not needed any more');
+    await expect(rows.filter({ hasText: 'Approved' }).first()).not.toContainText('Not needed any more');
   });
 
   test('a fix that needs no window says it runs soon', async ({ page }) => {

@@ -172,6 +172,7 @@ function Get-GuardListHtml {
 }
 
 function Get-PendingCardHtml {
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'App', Justification = 'Used inside the script block.')]
     param($Row, [hashtable]$App)
     $code = [string]$Row['action_code']
     $id = [long]$Row['approval_id']
@@ -311,10 +312,10 @@ function ConvertTo-aDBAAppChangePage {
     & $add '</div><h2>What happened</h2><div class="panel scroll"><table><thead><tr><th>When (UTC)</th><th>What</th><th>Who</th></tr></thead><tbody>'
 
     $events = [System.Collections.Generic.List[object]]::new()
-    $event = { param($at, $what, $who, $more) $events.Add([pscustomobject]@{ At = [datetime]$at; What = $what; Who = $who; More = $more }) }
-    & $event $c['requested_utc'] 'Requested' $by ''
+    $addEvent = { param($at, $what, $who, $more) $events.Add([pscustomobject]@{ At = [datetime]$at; What = $what; Who = $who; More = $more }) }
+    & $addEvent $c['requested_utc'] 'Requested' $by ''
     $decided = Get-Cell $c 'decided_utc'
-    if ($null -ne $decided) { & $event $decided $(if ([string](Get-Cell $c 'approval_status') -eq 'rejected') { 'Denied' } else { 'Approved' }) (Get-Cell $c 'approver') '' }
+    if ($null -ne $decided) { & $addEvent $decided $(if ([string](Get-Cell $c 'approval_status') -eq 'rejected') { 'Denied' } else { 'Approved' }) (Get-Cell $c 'approver') '' }
     foreach ($t in $Timeline.Rows) {
         $ended = Get-Cell $t 'completed_utc'
         if ($null -eq $ended) { continue }     # asked or queued: already said above
@@ -326,7 +327,7 @@ function ConvertTo-aDBAAppChangePage {
         elseif ([string]$t['outcome'] -eq 'failed') { $what = 'Failed' }
         else { $what = 'Stopped' }
         $more = $(if ($detail) { '<br>' + (ConvertTo-Text $detail) }) + (Get-SnapshotHtml 'Before' (Get-Cell $t 'before_snapshot')) + (Get-SnapshotHtml 'After' (Get-Cell $t 'after_snapshot'))
-        & $event $ended $what (Get-Cell $t 'actor') $more
+        & $addEvent $ended $what (Get-Cell $t 'actor') $more
     }
     foreach ($e in ($events | Sort-Object -Property At)) {
         & $add ('<tr><td class="nw">' + (Format-ReportTime -Value $e.At) + '</td><td>' + $e.What + $e.More + '</td><td>' + (Get-PersonText $e.Who) + '</td></tr>')
@@ -383,7 +384,7 @@ $script:Columns = @{
 }
 
 function Format-SettingValue {
-    param([string]$Kind, [string]$Column, [object]$Value)
+    param([string]$Column, [object]$Value)
     if ($null -eq $Value -or $Value -is [System.DBNull]) { return '' }
     $v = [string]$Value
     if ($Column -eq 'enabled') { return $(if ($v -in '1', 'True') { 'on' } else { 'off' }) }
@@ -421,7 +422,7 @@ function ConvertTo-aDBAAppActivityPage {
                 if ($obj -eq 'action_catalog') { $name = Get-ReportActionTitle -ActionCode $name }
                 if ($obj -eq 'guard_definition' -and $name -eq 'app_allowlist') { $name = 'programs aDBA may disconnect' }
                 $what = (ConvertTo-Text ($prefix + $name)); $label = $col; if ($script:Columns.ContainsKey($col)) { $label = $script:Columns[$col] }
-                $old = Format-SettingValue -Kind $obj -Column $col -Value $r['old_value']; $new = Format-SettingValue -Kind $obj -Column $col -Value $r['new_value']
+                $old = Format-SettingValue -Column $col -Value $r['old_value']; $new = Format-SettingValue -Column $col -Value $r['new_value']
                 if ($col -eq 'enabled' -or $col -eq 'tier') { $label = '' }
                 $result = $(if ($label) { (ConvertTo-Text $label) + ' ' }) + $(if ($old) { 'from ' + (ConvertTo-Text $old) + ' ' }) + 'to <b>' + $(if ($new) { ConvertTo-Text $new } else { 'nothing' }) + '</b>'
             }
