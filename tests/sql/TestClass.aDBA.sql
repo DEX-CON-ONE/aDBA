@@ -89,6 +89,7 @@ BEGIN
         (N'notify_token_ttl_minutes'),
         (N'notify_max_age_minutes'),
         (N'approved_action_max_wait_days'),
+        (N'retry_job_names'),
         (N'outbound_retention_days'),
         (N'metric_sample_retention_days'),
         (N'job_rollup_interval_minutes'), (N'job_fleetwatch_interval_minutes'),
@@ -4715,18 +4716,19 @@ BEGIN
     EXEC tSQLt.FakeTable @TableName = N'adba.approval', @Identity = 0;
     EXEC tSQLt.FakeTable @TableName = N'adba.incident', @Identity = 0;
     DECLARE @past DATETIME2 (3) = DATEADD(HOUR, -1, SYSUTCDATETIME()), @later DATETIME2 (3) = DATEADD(HOUR, 1, SYSUTCDATETIME());
-    INSERT INTO adba.incident (incident_id, status) VALUES (1, N'open'), (2, N'open'), (3, N'open'), (4, N'open');
+    INSERT INTO adba.incident (incident_id, status) VALUES (1, N'open'), (2, N'open'), (3, N'open'), (4, N'open'), (5, N'open');
     INSERT INTO adba.approval (approval_id, incident_id, status, expires_utc) VALUES
         (1, 1, N'pending', @past),                              -- lapsed: closes incident 1
         (2, 2, N'pending', @past), (3, 2, N'pending', @later),  -- one is still waiting
         (4, 3, N'approved', @past),                             -- decided: never touched
-        (5, 4, N'pending', @later);
+        (5, 4, N'pending', @later),
+        (6, 5, N'expired', @past);                              -- expired by a late answer: closes incident 5
 
     EXEC adba.usp_approval_expire;
 
     DECLARE @a NVARCHAR (200) = (SELECT STRING_AGG(CONCAT(approval_id, N'=', status), N' ') WITHIN GROUP (ORDER BY approval_id) FROM adba.approval),
             @i NVARCHAR (200) = (SELECT STRING_AGG(CONCAT(incident_id, N'=', status), N' ') WITHIN GROUP (ORDER BY incident_id) FROM adba.incident);
-    EXEC tSQLt.AssertEqualsString N'1=expired 2=expired 3=pending 4=approved 5=pending', @a;
-    EXEC tSQLt.AssertEqualsString N'1=closed 2=open 3=open 4=open', @i;
+    EXEC tSQLt.AssertEqualsString N'1=expired 2=expired 3=pending 4=approved 5=pending 6=expired', @a;
+    EXEC tSQLt.AssertEqualsString N'1=closed 2=open 3=open 4=open 5=closed', @i;
 END;
 GO

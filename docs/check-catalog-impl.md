@@ -94,7 +94,7 @@ so a shipped row's tier always equals its severity's canonical tier (a tSQLt tes
 | I3 | -134 | Availability group copies partly healthy (1) or unprotected (2), `adba.vw_replica_database` | static `>=1` / `>=2` | Critical | Critical | — (detection-only) |
 | I4 | -135 | Seconds the slowest copy is behind, `adba.vw_replica_database` | static `>300` / `>900` | Warning | Warning | — (detection-only) |
 | A3 | -136 | Crash dumps SQL Server wrote in the last 7 days, `adba.usp_crash_dumps` | static `>=1` / `>=3` (count) | Critical | Critical | — (detection-only) |
-| D4 | -137 | GB used by crash dumps, `adba.usp_crash_dumps` | static `>5` / `>20` | Warning | Warning | remove_crash_dumps (APPROVAL) |
+| D4 | -137 | GB of old crash dumps that can be removed, `adba.usp_crash_dumps` | static `>5` / `>20` | Warning | Warning | remove_crash_dumps (APPROVAL) |
 
 ## Test restores (B4)
 
@@ -126,10 +126,10 @@ and the run stops.
 
 SQL Server writes a dump each time it crashes or hits a serious internal error, and never removes
 one. On Linux a single dump can be several GB, so repeated crashes fill the disk. A3 reports new
-dumps: read the error log around the time of each. D4 reports the space they use and asks for
-approval to delete old ones. The clean-up keeps every dump from the last 7 days and the newest two
-of any age. Only `SQLDump<number>.mdmp/.txt/.log` files and, on Linux, `core.sqlservr.*` directly
-in the error log folder count. Managed Instance reads 0.
+dumps: read the error log around the time of each. D4 reports the space old ones use and asks for
+approval to delete them. The clean-up keeps every dump from the last 7 days and the newest two
+of any age. Only `SQLDump<number>.mdmp/.txt/.log` files and, on Linux, `core.sqlservr.<date and
+time>.<process number>` directly in the error log folder count. Dumps sent to another folder are not seen. Managed Instance reads 0.
 
 ## Failover checks (I1 to I4)
 

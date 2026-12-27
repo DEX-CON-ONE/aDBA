@@ -17,7 +17,10 @@
 --
 -- SAFETY: RECONFIGURE applies every pending server setting, not only ours. If someone else has
 -- left one pending, nothing is changed and the action fails with the setting's name.
--- Read-only databases and secondary replicas cannot be altered and are skipped.
+-- Read-only databases and secondary replicas cannot be altered and are skipped (H1 skips them too).
+-- One database that cannot be changed does not stop the others. If anything failed, the settings
+-- that did change are written to adba.remediation_audit with their old values, and then the
+-- action fails, naming what was not changed.
 -- =============================================================================
 CREATE PROCEDURE [adba].[usp_fix_config_drift]
     @plan_only BIT            = 0,
@@ -29,7 +32,7 @@ BEGIN
 
     DECLARE @msg NVARCHAR (2048);
     DECLARE @change TABLE (id INT IDENTITY (1, 1) PRIMARY KEY, database_name SYSNAME NULL, setting NVARCHAR (60) NOT NULL,
-                           old_value NVARCHAR (60) NOT NULL, new_value NVARCHAR (60) NOT NULL);
+                           old_value NVARCHAR (60) NOT NULL, new_value NVARCHAR (60) NOT NULL, error NVARCHAR (400) NULL);
 
     DECLARE @maxdop INT =
         (SELECT CASE WHEN MIN(n.cpus) > 8 THEN 8 ELSE MIN(n.cpus) END
@@ -109,7 +112,27 @@ BEGIN
         IF @db IS NULL BREAK;
         -- @setting and @new come from the fixed list above, never from outside.
         SET @do = N'ALTER DATABASE ' + QUOTENAME(@db) + N' SET ' + @setting + N' ' + @new + N' WITH NO_WAIT;';
-        EXEC sys.sp_executesql @do;
+        BEGIN TRY
+            EXEC sys.sp_executesql @do;
+        END TRY
+        BEGIN CATCH
+            UPDATE @change SET error = LEFT(ERROR_MESSAGE(), 400) WHERE id = @id;
+        END CATCH;
     END;
+
+    IF NOT EXISTS (SELECT 1 FROM @change WHERE error IS NOT NULL) RETURN;
+
+    -- An output value is lost when a procedure throws, so the undo record is saved here.
+    IF EXISTS (SELECT 1 FROM @change WHERE error IS NULL)
+        INSERT INTO adba.remediation_audit (sql_instance, action_code, tier, trigger_ref, before_snapshot, after_snapshot, outcome, error_text, completed_utc)
+        SELECT CONVERT(VARCHAR (32), SERVERPROPERTY('ServerName')), N'fix_config_drift', N'APPROVAL', N'chk:H1',
+               (SELECT database_name AS [database], setting, old_value AS [value] FROM @change WHERE error IS NULL ORDER BY id FOR JSON PATH),
+               (SELECT database_name AS [database], setting, new_value AS [value] FROM @change WHERE error IS NULL ORDER BY id FOR JSON PATH),
+               N'success', N'partly applied: these settings were changed, others failed', SYSUTCDATETIME();
+
+    SELECT @msg = LEFT(CONCAT(N'fix_config_drift: not changed: ',
+                              STRING_AGG(CONVERT(NVARCHAR (MAX), CONCAT(database_name, N' ', setting, N' (', error, N')')), N'; ')), 2000)
+    FROM @change WHERE error IS NOT NULL;
+    THROW 50024, @msg, 1;
 END;
 GO

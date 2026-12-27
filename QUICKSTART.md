@@ -209,8 +209,8 @@ UPDATE adba.config SET config_value = N'Index maintenance;Purge old rows' WHERE 
 
 What it does with backups:
 
-- A **full** backup (B1) that is overdue, or would be before the next maintenance window, gets a
-  `COPY_ONLY` full. An overdue **log** backup (B2)
+- A **full** backup (B1) that is overdue gets a `COPY_ONLY` full. Where aDBA took the last one, it
+  takes the next in the window before it would be overdue. A server with its own backup job is left to it. An overdue **log** backup (B2)
   gets a normal log backup, preceded by one normal full if the database has no log chain yet.
   aDBA's log backups become part of the chain, so a point-in-time restore needs them too.
   If another tool owns log backups on this server, let that tool fix a B2 alert instead.

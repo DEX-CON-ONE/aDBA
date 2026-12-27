@@ -7,7 +7,8 @@
 -- remove_crash_dumps action, which always needs a person's approval.
 --
 -- WHAT COUNTS AS A DUMP: entries directly in the folder that holds the SQL Server error log,
--- named SQLDump<number>.mdmp/.txt/.log (one dump is up to three files) or core.sqlservr.*
+-- named SQLDump<number>.mdmp/.txt/.log (one dump is up to three files) or
+-- core.sqlservr.<date and time>.<process number>
 -- (Linux: one dump is a folder ending .d plus a .json and a .txt file, or a bare file plus a
 -- .log file). Nothing else is ever counted or removed.
 --
@@ -23,12 +24,13 @@ CREATE PROCEDURE [adba].[usp_crash_dumps]
     @keep_newest  INT             = 2,
     @recent_count INT             = NULL OUTPUT,   -- dumps written in the last 7 days
     @total_gb     DECIMAL (28, 5) = NULL OUTPUT,   -- space all dumps use
+    @removable_gb DECIMAL (28, 5) = NULL OUTPUT,   -- space @remove = 1 would free
     @result       NVARCHAR (MAX)  = NULL OUTPUT    -- JSON summary of what was removed
 AS
 BEGIN
     SET NOCOUNT ON;
 
-    SELECT @recent_count = 0, @total_gb = 0;
+    SELECT @recent_count = 0, @total_gb = 0, @removable_gb = 0;
     IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) NOT IN (1, 2, 3, 4) RETURN;
     IF ISNULL(@keep_days, -1) < 0 OR ISNULL(@keep_newest, 0) < 1
         THROW 50023, 'crash_dumps: keep_days must be 0 or more and keep_newest at least 1', 1;
@@ -65,7 +67,11 @@ BEGIN
     WHERE f.path = CONCAT(@dir, @sep, f.name)
       AND ( (f.is_dir = 0 AND f.name LIKE N'SQLDump[0-9]%'
              AND (f.name LIKE N'%.mdmp' OR f.name LIKE N'%.txt' OR f.name LIKE N'%.log'))
-            OR (@sep = N'/' AND f.name LIKE N'core.sqlservr.%') );
+            OR (@sep = N'/' AND f.name LIKE N'core.sqlservr.[0-9]%') );
+
+    -- A real core dump's name holds only digits, _ and . after core.sqlservr. Anything else is a
+    -- file somebody made, for example a bundle saved for a support case.
+    DELETE FROM #dump WHERE dump_name LIKE N'core.sqlservr.%' AND STUFF(dump_name, 1, 14, N'') LIKE N'%[^0-9._]%';
 
     DECLARE @path NVARCHAR (512), @bytes BIGINT;
     DECLARE dirs CURSOR LOCAL STATIC FOR SELECT path FROM #dump WHERE is_dir = 1;
@@ -87,8 +93,6 @@ BEGIN
     FROM (SELECT dump_name FROM #dump GROUP BY dump_name
           HAVING MAX(written) > DATEADD(DAY, -7, SYSDATETIME())) r;
 
-    IF @remove = 0 RETURN;
-
     CREATE TABLE #old (path NVARCHAR (512) NOT NULL, dump_name NVARCHAR (260) NOT NULL, bytes BIGINT NOT NULL, gone BIT NOT NULL DEFAULT (0));
     INSERT INTO #old (path, dump_name, bytes)
     SELECT d.path, d.dump_name, d.bytes
@@ -96,6 +100,9 @@ BEGIN
     JOIN (SELECT dump_name, written = MAX(written), rn = ROW_NUMBER() OVER (ORDER BY MAX(written) DESC, dump_name DESC)
           FROM #dump GROUP BY dump_name) g ON g.dump_name = d.dump_name
     WHERE g.rn > @keep_newest AND g.written <= DATEADD(DAY, -@keep_days, SYSDATETIME());
+
+    SELECT @removable_gb = ISNULL(SUM(bytes), 0) / 1073741824.0 FROM #old;
+    IF @remove = 0 RETURN;
 
     DECLARE @there INT;
     DECLARE old CURSOR LOCAL STATIC FOR SELECT path FROM #old;

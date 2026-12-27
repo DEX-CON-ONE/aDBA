@@ -21,7 +21,7 @@ Legend — Sev: I=Info W=Warning C=Critical E=Emergency · Adaptive: ✅ baselin
 | D1 | Data/log free space | Out-of-space outage | `sys.dm_db_file_space_usage`, file size | <20% / <10% | C | ✅ |
 | D2 | Disk/volume free | Volume full | DMV (`dm_os_volume_stats`) / Azure Monitor on MI | <15% / <7% | C | ✅ |
 | D3 | tempdb pressure | Contention / runaway | tempdb usage, waits | baseline dev | W | ✅ |
-| D4 | Crash dump space | Dumps fill the disk | same files, total size | >5 GB / >20 GB | W | ⛳ |
+| D4 | Crash dump space | Dumps fill the disk | same files, space that can be freed | >5 GB / >20 GB | W | ⛳ |
 | E1 | Wait-stat regression | Emerging perf problem | `dm_os_wait_stats` vs baseline | baseline dev | W | ✅ |
 | E2 | Plan regression / bad plans | Query slowdowns | query/procedure stats | baseline dev | W | ✅ |
 | E3 | PLE / memory pressure | Memory starvation | perf counters | baseline (not the 300 myth) | W | ✅ |

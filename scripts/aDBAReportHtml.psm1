@@ -169,7 +169,7 @@ function Get-ReportCheckReading {
         'C1' { if ($v -ge 9999) { return 'At least one database has no successful integrity check on record.' }; return "Last clean integrity check was $n days ago." }
         'C2' { return "$n damaged pages recorded." }
         'D2' { return 'Free space on at least one volume is below its limit.' }
-        'D4' { return "Crash dumps are using $n GB." }
+        'D4' { return "Old crash dumps are using $n GB that can be freed." }
         'G1' { return "$n jobs failed the last time they ran." }
         'H1' { return "$n settings differ from best practice." }
         default { return '' }

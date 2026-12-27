@@ -52,7 +52,12 @@
 --   once a check has already failed made each nightly backup later than the last, until one fell
 --   due after the window closed and that night was missed. So while a window is open, a database
 --   that would pass the check's warning age before the NEXT window opens is dealt with now. It
---   must already be past half that age, so one window never does the same work twice.
+--   must already be past half that age, so an ordinary nightly window never does it twice.
+--   Only where aDBA did the last one: a server with its own backup or CHECKDB job is left to it
+--   until the check fails. Only while the action is SAFE_AUTO: nobody is asked to approve work
+--   on a healthy database.
+--
+-- A FAILED or put-off attempt is passed over for the look-back, so one database cannot hold up the rest.
 --
 -- A DEFERRAL ("no window open") holds back repeats only until a window opens.
 --
@@ -110,12 +115,13 @@ BEGIN
     SELECT @window_open   = w.is_open,
            @next_window_h = DATEDIFF(MINUTE, @at_local, DATEADD(MINUTE, @utc_to_local_min, w.next_open_utc)) / 60.0
     FROM adba.ufn_window_resolve(@at_local, NULL, N'instance') w;
-    SET @next_window_h = ISNULL(@next_window_h, 0);
+    SET @next_window_h = ISNULL(@next_window_h, 100000);   -- no later window is planned
 
     -- The breached, action-linked checks to consider this tick. We read the engine's
     -- per-check latest result (dbo.sqlwatch_meta_check) joined to the aDBA sidecar.
     -- base_object_name carries the DATABASE name for an expanded per-DB check (NULL for a
     -- direct instance-scoped check); it threads into the trigger_ref + action context below.
+    DECLARE @run_ahead BIT;
     DECLARE @breaches TABLE
     (
         check_id         BIGINT        NOT NULL,
@@ -166,6 +172,7 @@ BEGIN
         JOIN dbo.sqlwatch_config_check cfg ON cfg.check_id = mc.check_id AND cfg.check_enabled = 1
         JOIN adba.check_meta m ON m.check_id = mc.check_id AND m.enabled = 1
         JOIN adba.action_catalog a ON a.action_code = m.action_code AND a.enabled = 1 AND a.requires_window = 1
+                                    AND a.tier = N'SAFE_AUTO'
         WHERE mc.sql_instance = @sql_instance
           AND mc.last_check_status = 'OK'
           AND ( (m.canon_ref = 'B1' AND m.action_code = N'run_backup')
@@ -182,6 +189,7 @@ BEGIN
     WHILE @@FETCH_STATUS = 0
     BEGIN
         DECLARE @context NVARCHAR (MAX) = NULL;
+        SELECT @run_ahead = CASE WHEN tier = N'SAFE_AUTO' THEN 1 ELSE 0 END FROM adba.action_catalog WHERE action_code = @action_code;
         -- An expanded per-DB check carries its database name in base_object_name; its dedup
         -- granularity is the DATABASE, so the trigger_ref is 'chk:<canon>:<db>' (e.g.
         -- 'chk:J1:aDBA_demo'). adba.usp_process_alerts matches remediation rows via
@@ -394,7 +402,8 @@ BEGIN
                 FROM adba.vw_user_database d
                 OUTER APPLY
                 (
-                    SELECT last_backup = MAX(b.backup_finish_date)
+                    SELECT last_backup = MAX(b.backup_finish_date),
+                           last_own    = MAX(CASE WHEN b.name = N'aDBA run_backup' THEN b.backup_finish_date END)
                     FROM msdb.dbo.backupset b
                     WHERE b.database_name = d.name
                       AND b.type = CASE WHEN @backup_type = N'LOG' THEN 'L' ELSE 'D' END
@@ -402,7 +411,8 @@ BEGIN
                 WHERE d.state_desc = N'ONLINE' AND d.takes_backups = 1
                   AND ( bk.last_backup IS NULL
                         OR DATEDIFF(HOUR, bk.last_backup, GETDATE()) > @max_age_h
-                        OR ( @backup_type = N'FULL' AND @window_open = 1
+                        OR ( @backup_type = N'FULL' AND @window_open = 1 AND @run_ahead = 1
+                             AND bk.last_own = bk.last_backup
                              AND DATEDIFF(HOUR, bk.last_backup, GETDATE()) * 2 > @max_age_h
                              AND DATEDIFF(HOUR, bk.last_backup, GETDATE()) + @next_window_h > @max_age_h ) )
                   AND ( @backup_type = N'FULL'
@@ -417,7 +427,7 @@ BEGIN
                         AND ra.action_code = @action_code
                         AND ra.trigger_ref = CONCAT(N'chk:', @canon_ref, N':', d.name)
                         AND ra.started_utc > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
-                        AND ( ra.outcome = N'success'
+                        AND ( ra.outcome IN (N'success', N'failed')
                               OR ( ra.outcome = N'deferred'
                                    AND ( @window_open = 0
                                          OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(
@@ -444,12 +454,21 @@ BEGIN
                            FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
                        )
                 FROM adba.vw_user_database d
-                CROSS APPLY (SELECT last_good = NULLIF(CONVERT(DATETIME, DATABASEPROPERTYEX(d.name, 'LastGoodCheckDbTime')), '19000101')) g
+                -- aDBA's own last good run counts too: SQL Server records none for a read-only database.
+                OUTER APPLY (SELECT own = DATEADD(MINUTE, @utc_to_local_min, MAX(ra.completed_utc))
+                             FROM adba.remediation_audit ra
+                             WHERE ra.sql_instance = @sql_instance AND ra.action_code = @action_code
+                               AND ra.trigger_ref = CONCAT(N'chk:', @canon_ref, N':', d.name)
+                               AND ra.outcome = N'success' AND ra.completed_utc IS NOT NULL) o
+                CROSS APPLY (SELECT recorded = NULLIF(CONVERT(DATETIME, DATABASEPROPERTYEX(d.name, 'LastGoodCheckDbTime')), '19000101')) p
+                CROSS APPLY (SELECT last_good = CASE WHEN p.recorded IS NULL OR o.own > p.recorded THEN o.own ELSE p.recorded END) g
                 CROSS APPLY (SELECT age_h = DATEDIFF(HOUR, g.last_good, GETDATE())) a
                 WHERE d.state_desc = N'ONLINE' AND d.is_secondary = 0
                   AND ( g.last_good IS NULL
                         OR DATEDIFF(DAY, g.last_good, GETDATE()) > @max_age_d
-                        OR ( @window_open = 1
+                        OR ( @window_open = 1 AND @run_ahead = 1
+                             -- aDBA did the last one: SQL Server records its start, the audit its end
+                             AND (p.recorded IS NULL OR p.recorded <= o.own)
                              AND a.age_h * 2 > @max_age_d * 24
                              AND a.age_h + @next_window_h > @max_age_d * 24 ) )
                   AND NOT EXISTS
@@ -458,8 +477,14 @@ BEGIN
                       WHERE ra.sql_instance = @sql_instance
                         AND ra.action_code = @action_code
                         AND ra.trigger_ref = CONCAT(N'chk:', @canon_ref, N':', d.name)
-                        AND ra.outcome = N'success'
-                        AND ra.started_utc > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
+                        AND ( ra.outcome = N'failed' AND ra.started_utc > DATEADD(HOUR, -20, SYSUTCDATETIME())
+                              OR ra.started_utc > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
+                                 AND ( ra.outcome = N'success'
+                                       OR ra.outcome = N'deferred'
+                                          AND ( @window_open = 0
+                                                OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(
+                                                               DATEADD(MINUTE, @utc_to_local_min, ra.started_utc), NULL, N'instance') w
+                                                           WHERE w.is_open = 1) ) ) )
                   )
                 ORDER BY g.last_good ASC, d.database_id ASC;
             END
@@ -549,6 +574,21 @@ BEGIN
                                     AND ra.trigger_ref = CONCAT(N'chk:', @canon_ref, N':', j.name)
                                     AND ra.started_utc > DATEADD(HOUR, -24, SYSUTCDATETIME()))
                 ORDER BY msdb.dbo.agent_datetime(h.run_date, h.run_time) DESC, j.name ASC;
+            END
+
+            -- ---- H1 / D4: ask only when there is something to do -------------
+            -- Without this, a finding that cannot be fixed would ask for approval again and again.
+            ELSE IF @action_code = N'fix_config_drift'
+            BEGIN
+                DECLARE @plan NVARCHAR (MAX) = NULL;
+                EXEC adba.usp_fix_config_drift @plan_only = 1, @before = @plan OUTPUT;
+                IF @plan <> N'[]' SET @context = N'{}';
+            END
+            ELSE IF @action_code = N'remove_crash_dumps'
+            BEGIN
+                DECLARE @removable DECIMAL (28, 5) = NULL;
+                EXEC adba.usp_crash_dumps @removable_gb = @removable OUTPUT;
+                IF @removable > 0 SET @context = N'{}';
             END
 
             -- Any other linked action: dispatch with an empty context (the action's

@@ -158,8 +158,10 @@ GO
         N'SELECT @output =
             (CASE WHEN (SELECT value_in_use FROM sys.configurations WHERE name = ''max degree of parallelism'') = 0 THEN 1 ELSE 0 END)
           + (CASE WHEN (SELECT value_in_use FROM sys.configurations WHERE name = ''cost threshold for parallelism'') = 5 THEN 1 ELSE 0 END)
-          + (SELECT COUNT(*) FROM sys.databases WHERE database_id > 4 AND (is_auto_shrink_on = 1 OR is_auto_close_on = 1))
-          + (SELECT COUNT(*) FROM sys.databases WHERE database_id > 4 AND page_verify_option_desc <> N''CHECKSUM'');',
+          + (SELECT COUNT(CASE WHEN d.is_auto_shrink_on = 1 OR d.is_auto_close_on = 1 THEN 1 END)
+                  + COUNT(CASE WHEN d.page_verify_option_desc <> N''CHECKSUM'' THEN 1 END)
+             FROM sys.databases d JOIN adba.vw_user_database u ON u.database_id = d.database_id
+             WHERE d.state_desc = N''ONLINE'' AND d.is_read_only = 0 AND u.is_secondary = 0);',
         N'H1: count of best-practice deviations (MAXDOP=0, cost-threshold=5, auto-shrink/close, non-CHECKSUM page verify).'),
     -- =========================== DOMAIN J: stats/index (ADAPTIVE) ===============
     -- J1 (-119) and J2 (-120) are now per-DB FAN-OUT templates (Section 1b) — they are no
@@ -413,7 +415,7 @@ GO
         N'DECLARE @n int; EXEC adba.usp_crash_dumps @recent_count = @n OUTPUT; SET @output = @n;',
         N'A3: crash dumps SQL Server wrote in the last 7 days. Each one is a crash or a serious internal error.'),
     (-137, N'aDBA D4 Space used by crash dumps (GB)', 720, N'>5', N'>20',
-        N'EXEC adba.usp_crash_dumps @total_gb = @output OUTPUT;',
+        N'EXEC adba.usp_crash_dumps @removable_gb = @output OUTPUT;',
         N'D4: space used by SQL Server crash dumps, in GB. SQL Server never removes them.')
     ) AS c(check_id, check_name, freq, warn, crit, query, descr)
 )

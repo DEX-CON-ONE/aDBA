@@ -226,11 +226,14 @@ DELETE FROM adba.remediation_audit WHERE action_code IN (N'run_backup', N'run_ch
 DECLARE @self SYSNAME = DB_NAME();
 EXEC adba.usp_run_backup @self, N'FULL';
 CREATE DATABASE aDBA_e2e_ahead;  ALTER DATABASE aDBA_e2e_ahead SET RECOVERY SIMPLE;
+CREATE DATABASE aDBA_e2e_theirs; ALTER DATABASE aDBA_e2e_theirs SET RECOVERY SIMPLE;
+DECLARE @theirs NVARCHAR (4000) = CONVERT(NVARCHAR (4000), SERVERPROPERTY('InstanceDefaultBackupPath')) + N'/aDBA_e2e_theirs.bak';
+BACKUP DATABASE aDBA_e2e_theirs TO DISK = @theirs WITH INIT;   -- the server's own backup job
 CREATE DATABASE aDBA_e2e_recent; ALTER DATABASE aDBA_e2e_recent SET RECOVERY SIMPLE;
 EXEC adba.usp_run_backup N'aDBA_e2e_ahead', N'FULL';
 EXEC adba.usp_run_backup N'aDBA_e2e_recent', N'FULL';
 UPDATE msdb.dbo.backupset SET backup_start_date = DATEADD(HOUR, -x.h, backup_start_date), backup_finish_date = DATEADD(HOUR, -x.h, backup_finish_date)
-FROM msdb.dbo.backupset b JOIN (VALUES (N'aDBA_e2e_ahead', 23), (N'aDBA_e2e_recent', 6)) x(db, h) ON x.db = b.database_name;
+FROM msdb.dbo.backupset b JOIN (VALUES (N'aDBA_e2e_ahead', 23), (N'aDBA_e2e_theirs', 19), (N'aDBA_e2e_recent', 6)) x(db, h) ON x.db = b.database_name;
 EXEC #check 'B1', @s OUTPUT;
 SET @ok = IIF(@s = 'OK', 1, 0);
 EXEC #expect @ok, N'a 23 hour old backup is still inside the 25 hour limit (B1)';
@@ -240,6 +243,9 @@ EXEC #expect @ok, N'outside a window a healthy database is left alone';
 EXEC #cycle; EXEC #cycle;
 SET @ok = IIF(dbo.e2e_backups(N'aDBA_e2e_ahead', 'D') = 2 AND dbo.e2e_backups(N'aDBA_e2e_recent', 'D') = 1, 1, 0);
 EXEC #expect @ok, N'a backup that would pass the limit before the next window is taken now, once; a recent one is not';
+SET @ok = IIF(dbo.e2e_backups(N'aDBA_e2e_theirs', 'D') = 1, 1, 0);
+EXEC #expect @ok, N'a healthy database that another job backs up is left to that job';
+ALTER DATABASE aDBA_e2e_theirs SET READ_ONLY;
 
 -- Asked for just before the window opens, and put off: it must run when the window opens.
 UPDATE msdb.dbo.backupset SET backup_start_date = DATEADD(HOUR, -30, backup_start_date), backup_finish_date = DATEADD(HOUR, -30, backup_finish_date)
@@ -268,9 +274,9 @@ UPDATE dbo.sqlwatch_meta_check SET last_check_status = 'WARNING', last_check_val
 UPDATE adba.config SET config_value = N'0' WHERE config_key = N'remediation_reopen_after_minutes';
 EXEC #cycle; EXEC #cycle; EXEC #cycle; EXEC #cycle; EXEC #cycle; EXEC #cycle;
 SELECT @n = COUNT(*) FROM adba.remediation_audit WHERE action_code = N'run_checkdb' AND after_snapshot IS NOT NULL AND outcome = N'success';
-SET @ok = IIF(@n = 3 AND NOT EXISTS (SELECT 1 FROM sys.databases WHERE database_id > 4
+SET @ok = IIF(@n = 4 AND NOT EXISTS (SELECT 1 FROM sys.databases WHERE database_id > 4 AND is_read_only = 0
                                      AND CONVERT(DATETIME, DATABASEPROPERTYEX(name, 'LastGoodCheckDbTime')) < DATEADD(DAY, -1, GETDATE())), 1, 0);
-EXEC #expect @ok, N'every overdue database gets one CHECKDB, and none is repeated';
+EXEC #expect @ok, N'every overdue database gets one CHECKDB, and none is repeated, even a read-only one';
 UPDATE adba.config SET config_value = N'60' WHERE config_key = N'remediation_reopen_after_minutes';
 UPDATE dbo.sqlwatch_meta_check SET last_check_status = NULL;
 
@@ -345,6 +351,28 @@ SET @ok = IIF(@err = 50024 AND EXISTS (SELECT 1 FROM sys.databases WHERE name = 
 EXEC #expect @ok, N'somebody else''s unapplied server setting is never applied by this fix';
 EXEC sys.sp_configure N'remote login timeout (s)', @remote; RECONFIGURE;
 
+-- One database that cannot be changed: the rest are, the old values are kept, the action fails.
+CREATE DATABASE aDBA_e2e_stuck;
+ALTER DATABASE aDBA_e2e_stuck SET AUTO_SHRINK ON;
+EXEC (N'CREATE TRIGGER e2e_stuck ON ALL SERVER FOR ALTER_DATABASE AS IF EVENTDATA().value(''(/EVENT_INSTANCE/DatabaseName)[1]'', ''sysname'') = N''aDBA_e2e_stuck'' THROW 51001, ''e2e'', 1;');
+DELETE FROM adba.remediation_audit WHERE action_code = N'fix_config_drift' AND error_text LIKE N'partly%';
+DECLARE @drift NVARCHAR (MAX);
+SET @err = 0;
+BEGIN TRY EXEC adba.usp_fix_config_drift; END TRY BEGIN CATCH SELECT @err = ERROR_NUMBER(), @drift = ERROR_MESSAGE(); END CATCH;
+DROP TRIGGER e2e_stuck ON ALL SERVER;
+PRINT CONCAT(@err, N' ', @drift);
+SET @ok = IIF(@err = 50024 AND @drift LIKE N'%aDBA_e2e_stuck AUTO_SHRINK%' AND @drift NOT LIKE N'%aDBA_e2e_recent%'
+              AND EXISTS (SELECT 1 FROM sys.databases WHERE name = N'aDBA_e2e_recent' AND page_verify_option_desc = N'CHECKSUM')
+              AND EXISTS (SELECT 1 FROM adba.remediation_audit WHERE action_code = N'fix_config_drift' AND error_text LIKE N'partly%'
+                          AND before_snapshot LIKE N'%NONE%' AND before_snapshot NOT LIKE N'%aDBA_e2e_stuck%'), 1, 0);
+EXEC #expect @ok, N'a setting that cannot be changed is named, the others are changed and their old values kept';
+DROP DATABASE aDBA_e2e_stuck;
+ALTER DATABASE aDBA_e2e_ahead SET AUTO_SHRINK ON;
+ALTER DATABASE aDBA_e2e_recent SET PAGE_VERIFY NONE;
+EXEC sys.sp_configure N'show advanced options', 1; RECONFIGURE;
+EXEC sys.sp_configure N'max degree of parallelism', 0; EXEC sys.sp_configure N'cost threshold for parallelism', 5; RECONFIGURE;
+EXEC sys.sp_configure N'show advanced options', 0; RECONFIGURE;
+
 DECLARE @h VARBINARY (32) = HASHBYTES('SHA2_256', N'e2e-drift'), @res NVARCHAR (24), @apid BIGINT;
 UPDATE adba.approval SET token_hash = @h WHERE action_code = N'fix_config_drift' AND status = N'pending';
 EXEC adba.usp_approval_decide @h, N'approve', N'e2e', @res OUTPUT, @apid OUTPUT;
@@ -357,6 +385,12 @@ SET @ok = IIF(@s = 'OK' AND EXISTS (SELECT 1 FROM adba.remediation_audit WHERE a
                                     AND before_snapshot LIKE N'%AUTO_SHRINK%' AND after_snapshot LIKE N'%CHECKSUM%')
               AND EXISTS (SELECT 1 FROM sys.configurations WHERE name = N'show advanced options' AND CONVERT(INT, value_in_use) = 0), 1, 0);
 EXEC #expect @ok, N'once approved it is applied, the old values are recorded, and H1 clears';
+UPDATE dbo.sqlwatch_meta_check SET last_check_status = 'WARNING' WHERE check_id IN (SELECT check_id FROM adba.check_meta WHERE canon_ref IN ('H1', 'D4'));
+DELETE FROM adba.remediation_audit WHERE action_code = N'fix_config_drift';
+DELETE FROM adba.approval WHERE action_code IN (N'fix_config_drift', N'remove_crash_dumps');
+EXEC #cycle;
+SET @ok = IIF(NOT EXISTS (SELECT 1 FROM adba.approval WHERE action_code IN (N'fix_config_drift', N'remove_crash_dumps')), 1, 0);
+EXEC #expect @ok, N'nobody is asked to approve a fix that has nothing to do';
 EXEC sys.sp_configure N'show advanced options', 1; RECONFIGURE;
 EXEC sys.sp_configure N'max degree of parallelism', @dop; EXEC sys.sp_configure N'cost threshold for parallelism', @ctp; RECONFIGURE;
 EXEC sys.sp_configure N'show advanced options', @adv; RECONFIGURE;
@@ -405,9 +439,12 @@ BEGIN
     SET @f = @logdir + N'core.sqlservr.01_01_2026_00_00_00.99' + IIF(@i = 1, N'.json', N'.txt');
     BACKUP DATABASE aDBA_e2e_recent TO DISK = @f WITH INIT, COPY_ONLY;
 END;
+SET @f = @logdir + N'core.sqlservr.support-case.bak';
+BACKUP DATABASE aDBA_e2e_recent TO DISK = @f WITH INIT, COPY_ONLY;
 EXEC adba.usp_crash_dumps @recent_count = @n2 OUTPUT;
 SET @ok = IIF(@n2 = @n + IIF(@log LIKE N'%/%', 1, 0), 1, 0);
-EXEC #expect @ok, N'the files of one crash count as one dump';
+EXEC #expect @ok, N'the files of one crash count as one dump, and a support bundle is not a dump';
+EXEC master.sys.xp_delete_files @f;
 IF @log LIKE N'%/%'
 BEGIN
     SET @f = @logdir + N'core.sqlservr.01_01_2026_00_00_00.99.*'; EXEC master.sys.xp_delete_files @f;
