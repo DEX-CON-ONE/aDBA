@@ -64,6 +64,7 @@ BEGIN
     CREATE TABLE #expected (config_key NVARCHAR(128) NOT NULL PRIMARY KEY);
     INSERT INTO #expected (config_key) VALUES
         (N'node_role'),
+        (N'server_label'),
         (N'server_environment'),
         (N'install_sqlwatch'),
         (N'install_maintenance_solution'),
