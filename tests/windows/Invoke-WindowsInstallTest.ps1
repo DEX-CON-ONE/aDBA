@@ -79,7 +79,7 @@ try {
     & (Join-Path $PackageRoot 'tools/Verify-Install.ps1') -SqlInstance $SqlInstance
     Assert-That ($LASTEXITCODE -eq 0) 'Verify-Install passes'
 
-    Invoke-Db -Database 'master' -Query 'ALTER DATABASE aDBA SET RECOVERY FULL; ALTER DATABASE aDBA SET ACCELERATED_DATABASE_RECOVERY = ON;' | Out-Null
+    Invoke-Db -Database 'master' -Query 'ALTER DATABASE aDBA SET RECOVERY FULL; ALTER DATABASE aDBA SET ACCELERATED_DATABASE_RECOVERY = ON WITH ROLLBACK IMMEDIATE;' | Out-Null
 
     # The guide says Windows PowerShell 5.1 works too. Running it again is also the upgrade path.
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -SqlInstance $SqlInstance -DacpacPath $common.DacpacPath -SenderScriptPath $common.SenderScriptPath -LeastPrivilege | Out-Host
