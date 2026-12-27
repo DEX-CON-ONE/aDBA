@@ -898,9 +898,6 @@ function Install-aDBAJobs {
     $notifyInt    = [int](Get-aDBAConfig -Key 'job_notify_interval_minutes'        -Fallback '1')
     $escInt       = [int](Get-aDBAConfig -Key 'job_escalation_interval_minutes'    -Fallback '5')
 
-    # Digest runs DAILY at job_digest_daily_time (HHmm, server-local) — previously this
-    # key was seeded but ignored and the job ran on a 1440-minute interval instead.
-    $digestTime       = Get-aDBADailyTime -Key 'job_digest_daily_time'       -Fallback '0700'
     $housekeepingTime = Get-aDBADailyTime -Key 'job_housekeeping_daily_time' -Fallback '0530'
     $restoreTestTime  = Get-aDBADailyTime -Key 'job_restoretest_daily_time'  -Fallback '0230'
     $metadataInt      = [int](Get-aDBAConfig -Key 'job_metadata_interval_minutes' -Fallback '60')
@@ -994,10 +991,11 @@ SET NOCOUNT ON;
 EXEC adba.usp_escalation_tick;
 '@
 
-    # Digest: roll up Info-tier notices once daily at job_digest_daily_time.
-    Set-aDBAAgentJob -Name "${prefix}Digest" -DailyAtTime $digestTime -StepCommand @'
+    # Digest: queue the morning report and the weekly change report when they are due. It looks
+    # every 15 minutes, so a new hour on the Settings page counts without reinstalling.
+    Set-aDBAAgentJob -Name "${prefix}Digest" -IntervalMinutes 15 -StepCommand @'
 SET NOCOUNT ON;
-EXEC adba.usp_build_digest;
+EXEC adba.usp_send_due_reports;
 '@
 
     # MetadataRefresh: database/file/counter lists + the per-database checks built from them.
@@ -1110,8 +1108,9 @@ $firstTick
  See / change config:   ./scripts/Get-aDBAConfig.ps1 -SqlInstance '$SqlInstance'
  Current posture:       $Posture (see above)
  Enable auto-fix later: ./scripts/Set-aDBAConfig.ps1 -SqlInstance '$SqlInstance' -RemediationMode auto_within_windows
- Notifications:         optional; copy scripts/notify.secrets.example.json -> notify.secrets.json
-                        on the SQL host (or set ADBA_NOTIFY_* env vars). Unconfigured channels
+ Notifications:         optional; for email run ./scripts/Set-aDBAEmail.ps1 on the SQL host. For chat
+                        copy scripts/notify.secrets.example.json -> notify.secrets.json there
+                        (or set ADBA_NOTIFY_* env vars). Unconfigured channels
                         are skipped, never fatal. Then prove it works:
                           ./scripts/Send-aDBANotifications.ps1 -SqlInstance '$SqlInstance' -TestMessage
  Full guide:            QUICKSTART.md

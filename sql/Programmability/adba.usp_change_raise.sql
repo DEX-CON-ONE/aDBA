@@ -78,7 +78,7 @@ BEGIN
                 file_name = @file_name, new_size_mb = @new_size_mb, backup_type = @backup_type,
                 run_now = @run_now
          FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
-    SELECT @summary = CONCAT(N'Approval required: ', display_name, N' on ', @instance, N', requested by ', @requested_by)
+    SELECT @summary = CONCAT(N'Approval required: ', display_name, N' on ', (SELECT label FROM adba.ufn_server_label(@instance)), N', requested by ', @requested_by)
     FROM adba.action_catalog WHERE action_code = @action_code;
     -- The same application as adba.usp_remediation_dispatch would choose.
     SELECT TOP (1) @application_id = e.application_id

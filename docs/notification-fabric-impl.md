@@ -44,13 +44,18 @@ and ADR-010 (security model).
 | `adba.usp_process_notifications` | the ADBA_NOTIFY consumer (routing, dedup, flap, digest, human path) |
 | `adba.usp_process_alerts` | the **detect→notify bridge**: every Warning/Critical/Emergency breach (and every recovery) enqueues an ADBA_NOTIFY `alert` — independent of remediation (see §3a) |
 | `adba.usp_approval_decide` | validate token-hash + flip status + re-enqueue the approved action |
-| `adba.usp_build_digest` | roll Info rows into a single daily digest email |
+| `adba.usp_build_digest` | the morning report, which also carries the day's Info rows (§3c) |
+| `adba.usp_build_change_report` | the change report: a week of changes and who approved them (§3c) |
+| `adba.usp_send_due_reports` | queues either report when its hour and day have come |
+| `adba.usp_change_notices` | one message when an approved change has run, failed or was dropped (§3c) |
+| `adba.usp_queue_report_email` | lays out a report as text and HTML |
 | `adba.usp_escalation_tick` | ack/SLA breach → escalate one tier / re-page |
 
 ### New PowerShell (`scripts/`)
 | File | Role |
 |---|---|
 | `Send-aDBANotifications.ps1` | the signed sender (the `aDBA - Notify` Agent job step) |
+| `Set-aDBAEmail.ps1` | saves the mail account in the local secret store, asking for the password hidden |
 | `Start-aDBAApp.ps1` | the app, which also answers the links in alerts. `Start-aDBAApprovalEndpoint.ps1` is its former name and still works |
 | `aDBANotifySecrets.psm1` | local secret-store loader (env / JSON / defaults) |
 | `aDBAMagicLink.psm1` | mint / verify / hash magic-link tokens (HMAC, constant-time) |
@@ -66,11 +71,12 @@ The sender and endpoint resolve secrets in this precedence: **environment variab
 
 | What | JSON path | Environment variable | Notes |
 |---|---|---|---|
+| Microsoft 365 app | `graph.tenantId` / `clientId` / `clientSecret` | `ADBA_NOTIFY_GRAPH_TENANT_ID` / `_CLIENT_ID` / `_CLIENT_SECRET` | used instead of SMTP when `tenantId` is set (§2a) |
 | SMTP host | `smtp.host` | `ADBA_NOTIFY_SMTP_HOST` | `localhost` for the smtp4dev demo |
 | SMTP port | `smtp.port` | `ADBA_NOTIFY_SMTP_PORT` | `25` for smtp4dev |
 | SMTP TLS | `smtp.useSsl` | `ADBA_NOTIFY_SMTP_USESSL` | `false` for smtp4dev |
 | Mail from | `smtp.from` | `ADBA_NOTIFY_SMTP_FROM` | |
-| Mail to | `smtp.to` | `ADBA_NOTIFY_SMTP_TO` | on-call mailbox |
+| Mail to | `smtp.to` | `ADBA_NOTIFY_SMTP_TO` | one address, or several separated by commas |
 | SMTP user/pass | `smtp.user` / `smtp.pass` | `ADBA_NOTIFY_SMTP_USER` / `_PASS` | blank = anonymous (smtp4dev) |
 | Teams webhook | `webhooks.teams` | `ADBA_NOTIFY_WEBHOOK_TEAMS` | **Power Automate "Workflows" URL** (not legacy O365) |
 | Slack webhook | `webhooks.slack` | `ADBA_NOTIFY_WEBHOOK_SLACK` | Slack incoming webhook |
@@ -92,10 +98,43 @@ filled in, that channel is skipped (the run still succeeds and Email still sends
 - Front the approval endpoint with a reverse proxy + TLS; the proxy can also require single sign-on.
 
 ### Non-secret config (lives in `adba.config`, set at install)
-`job_notify_interval_minutes`, `job_escalation_interval_minutes`, `job_digest_daily_time`,
+`job_notify_interval_minutes`, `job_escalation_interval_minutes`, `morning_email_enabled`,
+`morning_email_hour`, `change_report_day`, `change_result_messages` (§3c),
 `approval_endpoint_base_url`, `notify_token_ttl_minutes`, `notify_max_age_minutes` (§5b),
 `outbound_retention_days`. These are behaviour defaults only —
 **never** secrets.
+
+### 2a. Email through Microsoft 365
+
+Exchange Online is [ending password sign-in for SMTP](https://techcommunity.microsoft.com/blog/exchange/reminder-smtp-auth-basic-authentication-will-be-disabled-by-default-soon/4583078),
+so aDBA can send through Microsoft Graph with an app sign-in instead. Make the app able to send as
+**one mailbox only**. You need an administrator of the Microsoft 365 organisation.
+
+1. In the Exchange admin center, create a shared mailbox to send from, for example `adba@example.com`.
+2. In the Microsoft Entra admin center, under **App registrations**, register an app called `aDBA mail`.
+   Note its **Application (client) ID** and **Directory (tenant) ID**. Under **Certificates & secrets**,
+   create a client secret and keep its **value** for step 5. Note when it expires: sending stops that day.
+   Give the app **no** API permissions. `Mail.Send` granted there covers every mailbox, and the limit in
+   step 4 does not narrow it.
+3. Open the same app under **Enterprise applications** and note its **Object ID**. It differs from the
+   one under App registrations.
+4. In Exchange Online PowerShell, allow the app to send as that mailbox:
+   ```powershell
+   New-ServicePrincipal -AppId <application id> -ObjectId <object id from step 3> -DisplayName 'aDBA mail'
+   New-ManagementScope -Name 'aDBA mailbox' -RecipientRestrictionFilter "PrimarySmtpAddress -eq 'adba@example.com'"
+   New-ManagementRoleAssignment -App <application id> -Role 'Application Mail.Send' -CustomResourceScope 'aDBA mailbox'
+   Test-ServicePrincipalAuthorization -Identity <application id> -Resource adba@example.com
+   ```
+   The last line must show `InScope` as `True`, and `False` for any other mailbox. Sending can take up to
+   two hours to start working ([Microsoft's description](https://learn.microsoft.com/en-us/exchange/permissions-exo/application-rbac)).
+5. On the machine that sends:
+   ```powershell
+   ./scripts/Set-aDBAEmail.ps1 -From adba@example.com -To you@example.com -TenantId <tenant id> -ClientId <application id>
+   ./scripts/Send-aDBANotifications.ps1 -SqlInstance <inst> -TestMessage
+   ```
+
+The sender needs to reach `login.microsoftonline.com` and `graph.microsoft.com` over HTTPS. CI tests
+it against a stand-in for both, not against Microsoft 365 itself.
 
 ---
 
@@ -153,6 +192,17 @@ Two operator-tunable knobs in `adba.config`: `alert_modulation_window_minutes` (
 recent a remediation outcome counts as "this cycle") and `alert_dedup_window_minutes` (default 60 —
 how long an unchanged alert self-suppresses).
 
+**The server's name in messages.** Messages show SQL Server's own name. In a container that is
+often an id, so give the server a name people know:
+
+```powershell
+./scripts/Set-aDBAConfig.ps1 -SqlInstance 'HOST\INSTANCE' -Key 'server_label' -Value 'Sales server'
+```
+
+Messages and the text of approval requests use it. Page headings and stored records keep the real
+name.
+A request that is already waiting keeps the name it was raised with.
+
 ### 3b. Quiet periods
 
 Before planned work, hold back the alerts:
@@ -175,6 +225,22 @@ VALUES (N'Sunday patching', 1, '02:00', '04:00', N'quiet');
 ```
 
 A quiet period does not stop aDBA from making changes. For that, use a window of type `blackout`.
+
+### 3c. What arrives by email
+
+| Email | When | What is in it |
+|---|---|---|
+| **Morning report** | daily from `morning_email_hour` (7, server time), also on a quiet day | decisions that wait, open problems, what aDBA did in 24 hours, planned work, other servers (on a central server), Info notices, gaps in monitoring |
+| **Alert** | within minutes, on every channel routed for its tier | what is wrong, in plain words. Unchanged, it repeats after `alert_dedup_window_minutes` (240 on a new install, 60 on one made with 1.0), and at least hourly for an Emergency |
+| **Approval request** | when aDBA needs a decision | what, why, and links to approve or deny |
+| **Change result** | within minutes of an approved or requested change ending | done, failed or not done, who approved it, the message. Not for automatic work, and held during a quiet period |
+| **Change report** | weekly on `change_report_day` (Monday), if anything changed | each change a person decided about, with who and when; automatic work counted per kind; every failure |
+| **Backlog summary** | after delivery was down | how many old alerts were closed (§5b) |
+
+Alerts, approval requests, change results and backlog summaries also go to the chat channels you set
+up. The two reports are email only. `adba.usp_send_due_reports` looks every 15 minutes, so a server that
+was off at the hour sends its report when it is back, on the same day. For another period, run for example
+`EXEC adba.usp_build_change_report @last_day = '2026-06-30', @days = 30;`.
 
 ---
 
@@ -212,7 +278,7 @@ forge a valid link (you'd need the HMAC key, which is not in the DB).
   `adba.usp_process_notifications`; step 2 (`CmdExec`, Windows only) runs
   `Send-aDBANotifications.ps1` to drain the spool. On Linux and Managed Instance see §5a.
 - **`aDBA - Escalation`** — runs `adba.usp_escalation_tick`.
-- **`aDBA - Digest`** — daily; runs `adba.usp_build_digest`.
+- **`aDBA - Digest`** — every 15 minutes; runs `adba.usp_send_due_reports` (§3c).
 
 Run **the app** as a Windows Service / Scheduled Task:
 ```
@@ -316,7 +382,7 @@ tSQLt (`tests/sql/TestClass.aDBA.sql`): routing-by-severity, Info→digest, dedu
 suppression, never-throttle-first-Emergency, digest rollup, approval approve/flip/requeue,
 single-use reuse rejection, expiry rejection, per-channel render shape, no-secret-in-payload,
 and the routing-seed contract. `tests/sql/EndToEnd.aDBA.sql` covers the backlog summary,
-escalation and digest; `tests/sql/Invoke-SenderTest.ps1` runs the real sender against a fake mail
+escalation, both reports and change results; `tests/sql/Invoke-SenderTest.ps1` runs the real sender against a fake mail
 and chat server (backlog, retry, unconfigured channel, approval links, `-LoopSeconds`). Both run
 in CI. PowerShell is PSScriptAnalyzer-clean; the magic-link
 mint/verify/hash and the secret loader are covered by inline functional checks.

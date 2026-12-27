@@ -161,7 +161,7 @@ Change things (every write supports `-WhatIf`):
 
 ```powershell
 # Set a config key
-./scripts/Set-aDBAConfig.ps1 -SqlInstance 'HOST\INSTANCE' -Key 'job_digest_daily_time' -Value '0630'
+./scripts/Set-aDBAConfig.ps1 -SqlInstance 'HOST\INSTANCE' -Key 'morning_email_hour' -Value '6'
 
 # Pin a threshold (ignore the adaptive baseline for this metric).
 # A pin cannot go past the metric's built-in floor or ceiling: pinning index_frag_pct at 15/30
@@ -283,19 +283,29 @@ the script's help; keep the file and any credentials out of source control.
 ./scripts/Export-aDBAFleetReport.ps1 -InstancesFile C:\aDBA\instances.json -OutputDirectory C:\aDBA\report
 ```
 
-You don't have to remember to look, either: the daily digest email
-(`adba.usp_build_digest`, sent by `scripts/Send-aDBANotifications.ps1`) now opens
-with this same health score and a top-5 findings list ahead of the usual rollup of
-the day's Info-tier notices — the digest **is** the daily report. It arrives once a
-day even on a quiet day with nothing else to say, so "still green" is itself a fact
-you get told, not something you have to go looking for.
+You don't have to remember to look, either. Once email is set up (step 8), a **morning
+report** arrives every day at 7: what waits for your decision, open problems, what aDBA did
+in the last 24 hours, and what it does not cover. It comes on a quiet day too, so if it is
+missing, something is wrong. On Mondays a **change report** lists the changes of the last
+seven days, with who approved them. Change the hour and day, or turn them off, in the app under
+**Settings, Alerts**.
 
 ## 9. Notifications (optional)
 
-Copy `scripts/notify.secrets.example.json` to `scripts/notify.secrets.json` **on the
-SQL Server host** and fill in only the channels you use (SMTP, Teams/Slack/Discord
-webhooks), or set the corresponding `ADBA_NOTIFY_*` environment variables. Unconfigured
-channels are skipped, never fatal. Secrets never go in the database.
+For email, run this **on the machine that sends** (the SQL Server host, unless you run the
+sender elsewhere). It asks for the password without showing it:
+
+```powershell
+./scripts/Set-aDBAEmail.ps1 -From adba@example.com -To you@example.com -SmtpHost smtp.example.com -User adba@example.com
+```
+
+For Microsoft 365, use [an app limited to one mailbox](docs/notification-fabric-impl.md#2a-email-through-microsoft-365)
+instead: Microsoft is ending password sign-in for SMTP there.
+
+For Teams, Slack, Discord and pager webhooks, copy `scripts/notify.secrets.example.json` to
+`scripts/notify.secrets.json` if it does not exist, and fill in the ones you use. `ADBA_NOTIFY_*`
+environment variables work too. Unconfigured channels are skipped, never fatal. Secrets never
+go in the database.
 
 Then send yourself a test message on every channel you configured:
 

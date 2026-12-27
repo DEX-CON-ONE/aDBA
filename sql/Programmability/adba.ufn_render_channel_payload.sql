@@ -4,7 +4,7 @@
 -- ADR-007 adapters: turn the channel-NEUTRAL core (subject + body_md + a few facts +
 -- magic-link placeholders) into the per-channel JSON the sender posts VERBATIM. One
 -- inline TVF, one row out (rendered_payload), branching on @channel:
---   EMAIL   -> a minimal JSON envelope { "format":"html", "subject":..., "html":... }
+--   EMAIL   -> a JSON envelope { "format":"html", "subject":..., "html":... }
 --              (the sender builds the MIME mail; HTML body is escaped product voice).
 --   TEAMS   -> Adaptive Card 1.4 inside a Power Automate "Workflows" attachments
 --              envelope (NOT a legacy O365 MessageCard — those retire May 2026, ADR-007).
@@ -85,13 +85,17 @@ RETURN
         WHEN N'EMAIL' THEN
             CONCAT(
               N'{"format":"html","subject":"', e.j_subject,
-              N'","html":"<h2>', e.h_subject, N'</h2><p><b>Severity:</b> ', e.h_sev,
-              N'</p><pre style=\"white-space:pre-wrap;font-family:Segoe UI,Arial,sans-serif\">',
-              e.h_body, N'</pre>',
-              CASE WHEN e.has_appr = 1 THEN CONCAT(N'<p><a href=\"', e.u_appr, N'\">Approve</a></p>') ELSE N'' END,
-              CASE WHEN e.has_deny = 1 THEN CONCAT(N'<p><a href=\"', e.u_deny, N'\">Deny</a></p>')    ELSE N'' END,
-              CASE WHEN e.has_ack  = 1 THEN CONCAT(N'<p><a href=\"', e.u_ack,  N'\">Acknowledge</a></p>') ELSE N'' END,
-              N'"}')
+              N'","html":"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"></head><body style=\"margin:0;padding:0;background:#f5f7f9\">',
+              N'<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr><td align=\"center\" style=\"padding:20px 10px\">',
+              N'<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:640px;background:#ffffff;border:1px solid #dfe5ea;font-family:Segoe UI,Arial,sans-serif\">',
+              N'<tr><td style=\"background:#0b1220;padding:12px 24px;font-size:14px;color:#c5d0dd\"><b style=\"color:#ffffff\">aDBA</b>&nbsp; ', e.h_sev, N'</td></tr>',
+              N'<tr><td style=\"padding:20px 24px 0;border-top:4px solid #', e.colour, N';font-size:20px;line-height:27px;font-weight:bold;color:#111a24\">', e.h_subject, N'</td></tr>',
+              N'<tr><td style=\"padding:12px 24px 18px;font-size:15px;line-height:22px;color:#111a24;white-space:pre-line\">', REPLACE(e.h_body, N'\n', N'<br>'), N'</td></tr>',
+              N'<tr><td style=\"padding:0 24px 14px\">',
+              CASE WHEN e.has_appr = 1 THEN CONCAT(N'<a href=\"', e.u_appr, N'\" style=\"display:inline-block;margin:0 10px 10px 0;padding:10px 20px;background:#0b7a38;color:#ffffff;font-size:15px;font-weight:bold;text-decoration:none\">Approve</a>') ELSE N'' END,
+              CASE WHEN e.has_deny = 1 THEN CONCAT(N'<a href=\"', e.u_deny, N'\" style=\"display:inline-block;margin:0 10px 10px 0;padding:10px 20px;background:#c42b2c;color:#ffffff;font-size:15px;font-weight:bold;text-decoration:none\">Deny</a>') ELSE N'' END,
+              CASE WHEN e.has_ack = 1 THEN CONCAT(N'<a href=\"', e.u_ack, N'\" style=\"display:inline-block;margin:0 10px 10px 0;padding:10px 20px;background:#33414f;color:#ffffff;font-size:15px;font-weight:bold;text-decoration:none\">Acknowledge</a>') ELSE N'' END,
+              N'</td></tr></table></td></tr></table></body></html>"}')
 
         -- ---------------------------------------------------------------- TEAMS (Workflows + Adaptive Card 1.4)
         WHEN N'TEAMS' THEN

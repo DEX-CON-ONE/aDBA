@@ -56,12 +56,10 @@ GO
 MERGE [adba].[notification_template] AS tgt
 USING (VALUES
     (N'alert', NULL, N'markdown',
-     N'[{{SEVERITY}}] {{INSTANCE}} — {{CHECK}}: {{SUMMARY}}',
-     N'Check {{CHECK}} on {{INSTANCE}} is {{SEVERITY}}.
+     N'[{{SEVERITY}}] {{INSTANCE}}: {{TITLE}}',
+     N'{{SUMMARY}}
 
-{{SUMMARY}}
-
-Detected at {{TIME_UTC}} UTC.'),
+Found {{TIME}} server time. Check {{CHECK}}.'),
 
     (N'remediation', NULL, N'markdown',
      N'[{{SEVERITY}}] {{INSTANCE}} — auto-remediated: {{WHAT}}',
@@ -76,14 +74,14 @@ After:  {{AFTER}}
 Completed at {{TIME_UTC}} UTC.'),
 
     (N'approval', NULL, N'markdown',
-     N'[{{SEVERITY}}] {{INSTANCE}} — approval required: {{WHAT}}',
-     N'A risky action needs your approval on {{INSTANCE}}.
+     N'[{{SEVERITY}}] {{INSTANCE}}: your approval is needed: {{WHAT}}',
+     N'aDBA will not do this without your approval.
 
-What:   {{WHAT}}
-Why:    {{WHY}}
-Trigger: {{TRIGGER}}
+What: {{WHAT}}
+Why: {{WHY}}
+For: {{TRIGGER}}
 
-Use the Approve / Deny links below. The link is single-use and time-boxed.'),
+The links below work once and expire.'),
 
     (N'digest', NULL, N'markdown',
      N'[Info] aDBA daily digest — {{INSTANCE}}',
@@ -95,4 +93,26 @@ Use the Approve / Deny links below. The link is single-use and time-boxed.'),
 WHEN NOT MATCHED BY TARGET THEN
     INSERT ([kind],[channel],[format],[subject_tpl],[template_body])
     VALUES (src.[kind],src.[channel],src.[format],src.[subject_tpl],src.[template_body]);
+GO
+
+-- The wording shipped with 1.0. A row that somebody edited differs from it, or is flagged, and stays.
+UPDATE t SET subject_tpl = v.new_subject, template_body = v.new_body, modified_utc = SYSUTCDATETIME()
+FROM [adba].[notification_template] t
+JOIN (VALUES
+    (N'alert', N'%{{CHECK}}: {{SUMMARY}}', N'Check {{CHECK}} on {{INSTANCE}} is {{SEVERITY}}.%Detected at {{TIME_UTC}} UTC.',
+     N'[{{SEVERITY}}] {{INSTANCE}}: {{TITLE}}',
+     N'{{SUMMARY}}
+
+Found {{TIME}} server time. Check {{CHECK}}.'),
+    (N'approval', N'%approval required: {{WHAT}}', N'A risky action needs your approval on {{INSTANCE}}.%The link is single-use and time-boxed.',
+     N'[{{SEVERITY}}] {{INSTANCE}}: your approval is needed: {{WHAT}}',
+     N'aDBA will not do this without your approval.
+
+What: {{WHAT}}
+Why: {{WHY}}
+For: {{TRIGGER}}
+
+The links below work once and expire.')
+) v (kind, old_subject, old_body, new_subject, new_body)
+    ON v.kind = t.kind AND t.channel IS NULL AND t.user_modified = 0 AND t.subject_tpl LIKE v.old_subject AND t.template_body LIKE v.old_body;
 GO

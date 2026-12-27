@@ -11,10 +11,20 @@
   fixing the casing and type issues in the move to config-as-data.
 */
 
+-- The morning report used to run at a fixed time. Keep the hour somebody chose for it.
+INSERT INTO [adba].[config] ([config_key], [config_value], [data_type], [description], [is_secret_ref])
+SELECT N'morning_email_hour', CONVERT(NVARCHAR (10), TRY_CONVERT(INT, c.config_value) / 100), N'int', N'Hour (0-23, server time) from which the morning report and the change report are sent (adba.usp_send_due_reports).', 0
+FROM [adba].[config] c
+WHERE c.config_key = N'job_digest_daily_time' AND TRY_CONVERT(INT, c.config_value) BETWEEN 0 AND 2359
+  AND NOT EXISTS (SELECT 1 FROM [adba].[config] n WHERE n.config_key = N'morning_email_hour');
+DELETE FROM [adba].[config] WHERE config_key = N'job_digest_daily_time';
+GO
+
 MERGE [adba].[config] AS tgt
 USING (VALUES
         -- key                              value            data_type  description                                                          is_secret_ref
         (N'node_role',                       N'standalone',   N'string', N'Role of this node: standalone | agent | central (ADR-003).',        0),
+        (N'server_label',                    N'',             N'string', N'Name for this server in messages. Empty uses its real name.',        0),
         (N'server_environment',              N'Development',  N'string', N'Logical environment label for this install.',                        0),
         (N'install_sqlwatch',                N'true',         N'bool',   N'Whether the embedded SQLWATCH subset is active (legacy InstallSQLWatch).', 0),
         (N'install_maintenance_solution',    N'true',         N'bool',   N'Install Ola Hallengren maintenance solution (legacy key).',          0),
@@ -30,7 +40,7 @@ USING (VALUES
         -- Detect->notify alert bridge (canon §3). Window in which a same-cycle remediation_audit
         -- outcome modulates the alert tier, and the window an unchanged alert self-suppresses.
         (N'alert_modulation_window_minutes', N'15',           N'int',    N'How recent a remediation_audit outcome counts as "this cycle" for canon §3 alert modulation (adba.usp_process_alerts).', 0),
-        (N'alert_dedup_window_minutes',      N'60',           N'int',    N'How long an enqueued/sent alert suppresses an UNCHANGED repeat (adba.usp_process_alerts).', 0),
+        (N'alert_dedup_window_minutes',      N'240',          N'int',    N'How long an enqueued/sent alert suppresses an UNCHANGED repeat; at most 60 for an Emergency (adba.usp_process_alerts).', 0),
         -- aDBA Agent-job schedule cadences (minutes), consumed by Install-aDBA.ps1 when it
         -- (re)creates the scheduled jobs. Non-secret behaviour defaults; install-time overridable.
         (N'job_collectors_interval_minutes', N'1',            N'int',    N'aDBA - Collectors job cadence (minutes): drive the SQLWATCH logger/Broker collectors.', 0),
@@ -65,7 +75,11 @@ USING (VALUES
         (N'restore_test_max_gb',             N'200',          N'int',    N'Largest database (GB) to test. Larger ones are listed as a monitoring gap in the report.', 0),
         (N'restore_test_folder',             N'',             N'string', N'Folder on the server for the restored copy. Empty = the default data folder.', 0),
         (N'job_restoretest_daily_time',      N'0230',         N'string', N'aDBA - RestoreTest daily run time (HHmm, server-local).', 0),
-        (N'job_digest_daily_time',           N'0700',         N'string', N'aDBA - Digest daily run time (HHmm, server-local): roll up Info notices.', 0),
+        -- Reports by email (adba.usp_send_due_reports) and the outcome of approved changes.
+        (N'morning_email_enabled',           N'true',         N'bool',   N'Send the morning report (adba.usp_build_digest).', 0),
+        (N'morning_email_hour',              N'7',            N'int',    N'Hour (0-23, server time) from which the morning report and the change report are sent (adba.usp_send_due_reports).', 0),
+        (N'change_report_day',               N'1',            N'int',    N'Day of the weekly change report: 1 = Monday to 7 = Sunday, 0 = never (adba.usp_build_change_report).', 0),
+        (N'change_result_messages',          N'true',         N'bool',   N'Send a message when a change that a person approved or asked for has run, failed or was dropped (adba.usp_change_notices).', 0),
         -- Magic-link approval endpoint base URL the SENDER embeds in actionable messages.
         -- NON-SECRET (it is the public/LAN address operators click). The HMAC signing key
         -- that protects the token is NOT here — it lives in the sender''s local secret store.

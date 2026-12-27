@@ -64,6 +64,7 @@ BEGIN
     CREATE TABLE #expected (config_key NVARCHAR(128) NOT NULL PRIMARY KEY);
     INSERT INTO #expected (config_key) VALUES
         (N'node_role'),
+        (N'server_label'),
         (N'server_environment'),
         (N'install_sqlwatch'),
         (N'install_maintenance_solution'),
@@ -84,7 +85,7 @@ BEGIN
         (N'backup_retention_days'), (N'backup_min_free_mb'),
         (N'restore_test_enabled'), (N'restore_test_every_days'), (N'restore_test_max_minutes'),
         (N'restore_test_max_gb'), (N'restore_test_folder'), (N'job_restoretest_daily_time'),
-        (N'job_digest_daily_time'),
+        (N'morning_email_enabled'), (N'morning_email_hour'), (N'change_report_day'), (N'change_result_messages'),
         (N'approval_endpoint_base_url'),
         (N'notify_token_ttl_minutes'),
         (N'notify_max_age_minutes'),
@@ -2278,6 +2279,7 @@ AS
 BEGIN
     EXEC tSQLt.FakeTable @TableName = N'adba.outbound_message', @Identity = 1;
 
+    -- Notices about another server go into this server's one report.
     DECLARE @inst VARCHAR(32) = 'NOTIFY_T5';
     DECLARE @today DATE = CONVERT(DATE, SYSUTCDATETIME());
 
@@ -2289,7 +2291,7 @@ BEGIN
 
     EXEC adba.usp_build_digest @batch_date = @today;
 
-    IF (SELECT COUNT(*) FROM adba.outbound_message WHERE sql_instance=@inst AND dedup_key LIKE N'%DIGEST%' AND exec_status=N'pending') <> 1
+    IF (SELECT COUNT(*) FROM adba.outbound_message WHERE dedup_key LIKE N'%DIGEST%' AND exec_status=N'pending' AND body_md LIKE N'%item one%item two%') <> 1
         EXEC tSQLt.Fail 'expected exactly one rolled-up digest email.';
     IF EXISTS (SELECT 1 FROM adba.outbound_message WHERE sql_instance=@inst AND dedup_key IN (N'k1',N'k2') AND exec_status=N'pending')
         EXEC tSQLt.Fail 'digest constituents must be marked suppressed.';
@@ -2321,8 +2323,8 @@ BEGIN
                    WHERE sql_instance = @local_inst AND dedup_key LIKE N'%DIGEST%' AND body_md LIKE N'Health score:%')
         EXEC tSQLt.Fail 'the digest body must be prefixed with the health-score header.';
     IF NOT EXISTS (SELECT 1 FROM adba.outbound_message
-                   WHERE sql_instance = @local_inst AND dedup_key LIKE N'%DIGEST%' AND body_md LIKE N'%Top findings:%')
-        EXEC tSQLt.Fail 'the digest body must include the top-findings section.';
+                   WHERE sql_instance = @local_inst AND dedup_key LIKE N'%DIGEST%' AND body_md LIKE N'%Open problems:%')
+        EXEC tSQLt.Fail 'the digest body must list the open problems.';
 END;
 GO
 

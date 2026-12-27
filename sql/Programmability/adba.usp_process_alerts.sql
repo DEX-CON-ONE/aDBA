@@ -110,7 +110,8 @@ BEGIN
         baseline_threshold REAL          NULL,
         status_change      BIT           NULL,
         is_flapping        BIT           NULL,
-        base_object_name   NVARCHAR (128) NULL
+        base_object_name   NVARCHAR (128) NULL,
+        title              NVARCHAR (256) NULL
     );
 
     ;WITH ranked AS
@@ -123,13 +124,14 @@ BEGIN
     )
     INSERT INTO @latest (check_id, canon_ref, severity, escalation_tier, action_code, detects,
                          check_status, check_value, baseline_threshold, status_change, is_flapping,
-                         base_object_name)
+                         base_object_name, title)
     SELECT r.check_id, m.canon_ref, m.severity, m.escalation_tier, m.action_code, m.detects,
            r.check_status, r.check_value, r.baseline_threshold, r.status_change, r.is_flapping,
-           mc.base_object_name
+           mc.base_object_name, t.title
     FROM ranked r
     LEFT JOIN dbo.sqlwatch_meta_check mc
         ON mc.sql_instance = @sql_instance AND mc.check_id = r.check_id
+    OUTER APPLY adba.ufn_plain_title(mc.check_name) t
     -- The config row for this check carries check_template_id for an expanded per-DB check
     -- (the only table that does — dbo.sqlwatch_meta_check does NOT) AND check_enabled (a
     -- DISABLED check must neither alert nor "recover": the engine skips it, so its logger
@@ -159,12 +161,12 @@ BEGIN
     DECLARE @check_id BIGINT, @canon_ref VARCHAR (8), @severity NVARCHAR (12),
             @tier NVARCHAR (12), @action_code NVARCHAR (64), @detects NVARCHAR (512),
             @status VARCHAR (15), @check_value REAL, @baseline REAL,
-            @status_change BIT, @is_flapping BIT, @object_name NVARCHAR (128);
+            @status_change BIT, @is_flapping BIT, @object_name NVARCHAR (128), @title NVARCHAR (256);
 
     DECLARE c CURSOR LOCAL FAST_FORWARD FOR
         SELECT l.check_id, l.canon_ref, l.severity, l.escalation_tier, l.action_code, l.detects,
                l.check_status, l.check_value, l.baseline_threshold, l.status_change, l.is_flapping,
-               l.base_object_name
+               l.base_object_name, l.title
         FROM @latest l
         -- Only rows worth a notification: a current breach, OR a recovery (now OK but the
         -- status changed this run — i.e. it was breaching and just cleared). A FIRST-EVER
@@ -182,7 +184,7 @@ BEGIN
 
     OPEN c;
     FETCH NEXT FROM c INTO @check_id, @canon_ref, @severity, @tier, @action_code, @detects,
-                           @status, @check_value, @baseline, @status_change, @is_flapping, @object_name;
+                           @status, @check_value, @baseline, @status_change, @is_flapping, @object_name, @title;
 
     WHILE @@FETCH_STATUS = 0
     BEGIN
@@ -274,7 +276,8 @@ BEGIN
                     WHERE o.sql_instance = @sql_instance
                       AND o.dedup_key = @dedup_key
                       AND o.exec_status IN (N'pending', N'sending', N'sent')
-                      AND o.created_utc > DATEADD(MINUTE, -@dedup_min, SYSUTCDATETIME())
+                      -- An emergency that nobody ends is repeated at least every hour.
+                      AND o.created_utc > DATEADD(MINUTE, -CASE WHEN @eff_tier = N'Emergency' AND @dedup_min > 60 THEN 60 ELSE @dedup_min END, SYSUTCDATETIME())
                 )
                     SET @suppress = 1;
 
@@ -300,26 +303,17 @@ BEGIN
                 WHERE e.sql_instance = @sql_instance AND e.event_type IN (N'failover', N'restart')
                 ORDER BY e.event_id DESC;
 
-            -- A short human summary for the descriptor (the consumer also derives its own).
+            -- What a person reads first. The title of a per-database check may already end in the name.
+            SET @title = ISNULL(@title, @canon_ref);
+            IF @object_name IS NOT NULL AND CHARINDEX(@object_name, @title) = 0
+                SET @title = CONCAT(@title, N' (', @object_name, N')');
+            DECLARE @reading NVARCHAR (200) = (SELECT reading FROM adba.ufn_check_reading(@canon_ref, @check_value));
             DECLARE @summary NVARCHAR (1000) =
-                CASE WHEN @is_recovery = 1
-                     THEN CONCAT(N'RECOVERED: ', @canon_ref,
-                                 CASE WHEN @object_name IS NOT NULL THEN N' (' + @object_name + N')' ELSE N'' END,
-                                 N' is back to OK on ', @sql_instance)
-                     WHEN @alert_kind = N'remediated'
-                     THEN CONCAT(N'AUTO-REMEDIATED: ', @canon_ref, N' (', ISNULL(@detects, @canon_ref),
-                                 N')', CASE WHEN @object_name IS NOT NULL THEN N' for ' + @object_name END,
-                                 N' breached and was auto-fixed on ', @sql_instance)
-                     ELSE CONCAT(@status, N': ', @canon_ref, N' (', ISNULL(@detects, @canon_ref),
-                                 N')', CASE WHEN @object_name IS NOT NULL THEN N' for ' + @object_name END,
-                                 N' on ', @sql_instance,
-                                 CASE WHEN @check_value IS NOT NULL
-                                      THEN CONCAT(N' [value=', CONVERT(NVARCHAR(40), @check_value),
-                                                  CASE WHEN @baseline IS NOT NULL
-                                                       THEN N', threshold=' + CONVERT(NVARCHAR(40), @baseline) ELSE N'' END,
-                                                  N']')
-                                      ELSE N'' END)
-                END;
+                CASE WHEN @is_recovery = 1 THEN N'This is back to normal.'
+                     ELSE CONCAT(CASE WHEN @alert_kind = N'remediated' THEN N'aDBA found this and fixed it: '
+                                      WHEN @mod_outcome = N'failed' THEN N'aDBA tried to fix this and could not: ' END,
+                                 ISNULL(@detects, @canon_ref), N'.', NULLIF(N' ' + @reading, N' ')) END;
+            SET @title = CONCAT(CASE WHEN @is_recovery = 1 THEN N'Back to normal: ' WHEN @alert_kind = N'remediated' THEN N'Fixed: ' END, @title);
 
             -- ---------------------------------------------------------------
             -- Build the ADBA_NOTIFY 'alert' descriptor — EXACTLY the shape
@@ -336,7 +330,8 @@ BEGIN
                        severity    = @eff_severity,
                        dedup_hint  = @dedup_key,
                        params      = JSON_QUERY(
-                           (SELECT summary    = @summary,
+                           (SELECT title      = @title,
+                                   summary    = @summary,
                                    alert_kind = @alert_kind,
                                    object     = @object_name,
                                    check_value = @check_value,
@@ -382,7 +377,7 @@ BEGIN
         END CATCH;
 
         FETCH NEXT FROM c INTO @check_id, @canon_ref, @severity, @tier, @action_code, @detects,
-                               @status, @check_value, @baseline, @status_change, @is_flapping, @object_name;
+                               @status, @check_value, @baseline, @status_change, @is_flapping, @object_name, @title;
     END;
 
     CLOSE c;

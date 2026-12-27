@@ -65,7 +65,7 @@ function Get-CheckError {
 EXEC adba.usp_metadata_refresh; EXEC dbo.usp_sqlwatch_logger_performance; EXEC dbo.usp_sqlwatch_logger_requests_and_sessions;
 EXEC dbo.usp_sqlwatch_logger_disk_utilisation; EXEC adba.usp_record_availability; EXEC adba.usp_collect_metric_samples; EXEC dbo.usp_sqlwatch_internal_process_checks;
 EXEC adba.usp_process_remediations; EXEC adba.usp_process_alerts; EXEC adba.usp_baseline_refresh; EXEC adba.usp_close_stale_notifications;
-EXEC adba.usp_process_notifications; EXEC adba.usp_escalation_tick; EXEC adba.usp_build_digest;
+EXEC adba.usp_process_notifications; EXEC adba.usp_escalation_tick; EXEC adba.usp_build_digest; EXEC adba.usp_build_change_report; EXEC adba.usp_send_due_reports;
 '@
     Invoke-As -Query @"
 SET NOCOUNT ON;

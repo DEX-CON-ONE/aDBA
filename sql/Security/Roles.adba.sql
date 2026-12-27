@@ -76,6 +76,10 @@ GRANT EXECUTE ON [adba].[usp_escalation_tick] TO [adba_service];
 GO
 GRANT EXECUTE ON [adba].[usp_build_digest] TO [adba_service];
 GO
+GRANT EXECUTE ON [adba].[usp_build_change_report] TO [adba_service];
+GO
+GRANT EXECUTE ON [adba].[usp_send_due_reports] TO [adba_service];
+GO
 GRANT EXECUTE ON [adba].[usp_metadata_refresh] TO [adba_service];
 GO
 GRANT EXECUTE ON [adba].[usp_rollup_emit] TO [adba_service];

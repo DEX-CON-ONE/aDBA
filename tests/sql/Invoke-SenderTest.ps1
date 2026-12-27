@@ -85,6 +85,8 @@ try {
         ADBA_NOTIFY_WEBHOOK_PAGER = "http://127.0.0.1:$($fake.HttpPort)/down"
         ADBA_NOTIFY_WEBHOOK_TEAMS = $null; ADBA_NOTIFY_WEBHOOK_DISCORD = $null; ADBA_NOTIFY_HMAC_KEY = $null
         ADBA_NOTIFY_APPROVAL_BASEURL = 'http://approvals.example.test'
+        ADBA_NOTIFY_GRAPH_TENANT_ID = $null; ADBA_NOTIFY_GRAPH_CLIENT_ID = 'app-id'; ADBA_NOTIFY_GRAPH_CLIENT_SECRET = 'app&secret'
+        ADBA_NOTIFY_GRAPH_LOGIN_URL = "http://127.0.0.1:$($fake.HttpPort)"; ADBA_NOTIFY_GRAPH_API_URL = "http://127.0.0.1:$($fake.HttpPort)"
     }
     foreach ($name in $settings.Keys) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
@@ -109,6 +111,22 @@ try {
     $received.Clear()
     & $pwsh @run | Out-Null
     Assert-That ($received.Count -eq 0) 'the next run sends nothing again'
+
+    # The morning report, then the same through Microsoft 365.
+    Clear-Queue
+    Invoke-Db 'EXEC adba.usp_build_digest' | Out-Null
+    & $pwsh @run | Out-Null
+    $mail = Get-Received 'mail'
+    Assert-That ($mail.Count -eq 1 -and $mail[0].Body -match 'Health score' -and $mail[0].Body -match 'href="http://approvals\.example\.test/"' -and $mail[0].Body -notmatch '\{\{') 'the morning report arrives with links to the app'
+    Clear-Queue
+    Invoke-Db 'EXEC adba.usp_build_digest' | Out-Null
+    $env:ADBA_NOTIFY_GRAPH_TENANT_ID = 'tenant-id'; $env:ADBA_NOTIFY_SMTP_TO = 'dba@example.test, oncall@example.test'
+    & $pwsh @run | Out-Null
+    $token = Get-Received '/tenant-id/oauth2/v2.0/token'; $sent = Get-Received '/v1.0/users/adba%40example.test/sendMail'
+    Assert-That ($token.Count -eq 1 -and $token[0].Body -match 'client_secret=app%26secret' -and $sent.Count -eq 1 -and $sent[0].Auth -eq 'Bearer fake-token') 'with Microsoft 365 set up, the sender signs in and sends as the mailbox'
+    $message = $sent[0].Body | ConvertFrom-Json
+    Assert-That ($message.message.body.content -match 'Health score' -and $message.message.toRecipients.Count -eq 2 -and (Get-Received 'mail').Count -eq 0) 'to every reader, and not through SMTP as well'
+    $env:ADBA_NOTIFY_GRAPH_TENANT_ID = ''; $env:ADBA_NOTIFY_SMTP_TO = 'dba@example.test'
 
     # A broken webhook and one that is not configured.
     Clear-Queue

@@ -620,6 +620,84 @@ EXEC adba.usp_build_digest;
 SET @ok = IIF(EXISTS (SELECT 1 FROM adba.outbound_message WHERE dedup_key LIKE N'%|DIGEST|%' AND body_md LIKE N'%yesterday''s notice%'), 1, 0);
 EXEC #expect @ok, N'a notice raised after yesterday''s digest is in today''s';
 
+-- Metrics without data are counted; a failing channel is never folded into a count.
+BEGIN TRANSACTION;
+DELETE FROM adba.outbound_message;
+DELETE FROM adba.metric_sample;
+INSERT INTO adba.outbound_message (sql_instance, channel, severity, escalation_tier, dedup_key, subject, rendered_payload, exec_status, retry_count, last_error)
+SELECT @inst, c, N'Critical', N'Critical', CONCAT(N'gap', c), N'gap', N'{}', N'pending', 1, N'refused'
+FROM (VALUES (N'EMAIL'), (N'SLACK'), (N'TEAMS'), (N'DISCORD')) ch(c);
+EXEC adba.usp_build_digest;
+SET @ok = IIF(EXISTS (SELECT 1 FROM adba.outbound_message WHERE dedup_key LIKE N'%|DIGEST|%'
+                      AND body_md LIKE N'%more baselines in the last two days%'
+                      AND (LEN(body_md) - LEN(REPLACE(body_md, N'No data for baseline ', N''))) / LEN(N'No data for baseline.') = 2
+                      AND body_md LIKE N'%EMAIL: 1 message%' AND body_md LIKE N'%SLACK: 1 message%'
+                      AND body_md LIKE N'%TEAMS: 1 message%' AND body_md LIKE N'%DISCORD: 1 message%'), 1, 0);
+ROLLBACK TRANSACTION;
+EXEC #expect @ok, N'the morning report counts metrics without data, and names every failing channel';
+
+-- A name for the server changes the words only, never the keys.
+BEGIN TRANSACTION;
+DELETE FROM adba.outbound_message; DELETE FROM dbo.sqlwatch_meta_action_queue;
+UPDATE adba.config SET config_value = N'Sales & <HR>' WHERE config_key = N'server_label';
+EXEC adba.usp_build_digest;
+INSERT INTO dbo.sqlwatch_meta_action_queue (sql_instance, action_exec_type, action_exec)
+VALUES (@inst, 'ADBA_NOTIFY', '{"kind":"alert","canon_ref":"C2","trigger_ref":"chk:label","severity":"Critical","params":{"summary":"label"}}');
+EXEC adba.usp_process_notifications;
+SET @ok = IIF(EXISTS (SELECT 1 FROM adba.outbound_message WHERE dedup_key LIKE CONCAT(@inst, N'|DIGEST|%') AND subject LIKE N'Sales & <HR> morning report%'
+                      AND JSON_QUERY(rendered_payload) LIKE N'%Sales &amp; &lt;HR&gt;%' AND JSON_QUERY(rendered_payload) NOT LIKE N'%<HR>%</td>%')
+              AND EXISTS (SELECT 1 FROM adba.outbound_message WHERE channel = N'EMAIL' AND sql_instance = @inst AND dedup_key LIKE CONCAT(@inst, N'|C2|chk:label|%')
+                          AND subject LIKE N'%Sales & <HR>: label%'), 1, 0);
+ROLLBACK TRANSACTION;
+EXEC #expect @ok, N'messages use the name given to the server, and the keys do not';
+
+-- Reports: sent once, at the hour and on the day in the settings.
+DELETE FROM adba.outbound_message;
+DELETE FROM adba.change_request;
+EXEC adba.usp_send_due_reports @at_local = '2026-06-29 06:45:00';
+SET @ok = IIF(NOT EXISTS (SELECT 1 FROM adba.outbound_message), 1, 0);
+EXEC #expect @ok, N'no report is sent before its hour';
+EXEC adba.usp_send_due_reports @at_local = '2026-06-29 07:00:00';
+EXEC adba.usp_send_due_reports @at_local = '2026-06-29 07:15:00';
+SET @ok = IIF((SELECT COUNT(*) FROM adba.outbound_message) = 1 AND EXISTS (SELECT 1 FROM adba.outbound_message WHERE dedup_key LIKE N'%|DIGEST|2026-06-29'), 1, 0);
+EXEC #expect @ok, N'the morning report is sent once, and a week without changes sends no change report';
+
+DECLARE @ended DATETIME2 (3) = DATEADD(MINUTE, DATEDIFF(MINUTE, SYSDATETIME(), SYSUTCDATETIME()), CONVERT(DATETIME2 (3), '2026-07-01 12:00:00')), @asked BIGINT;
+INSERT INTO adba.incident (sql_instance, severity, summary, status) VALUES (@inst, N'Critical', N'e2e report', N'closed');
+INSERT INTO adba.approval (incident_id, action_code, status, expires_utc, approver, decided_utc)
+VALUES (SCOPE_IDENTITY(), N'grow_file', N'consumed', @ended, N'approver:sam', @ended);
+SET @asked = SCOPE_IDENTITY();
+INSERT INTO adba.change_request (sql_instance, action_code, tier, change_class, resolved_impact, state, target_ref, approval_id, closed_utc, closed_outcome, closed_by, closed_note, context)
+VALUES (@inst, N'grow_file',  N'APPROVAL',  N'normal',   N'NON_IMPACTING', N'failed',      N'Sales <b>{{APP_URL}}', @asked, @ended, N'failed', N'system', N'The disk is full.', N'{"q":"secret query text"}'),
+       (@inst, N'run_backup', N'SAFE_AUTO', N'standard', N'NON_IMPACTING', N'implemented', N'HR',    NULL, @ended, N'implemented', N'system', NULL, NULL),
+       (@inst, N'run_backup', N'SAFE_AUTO', N'standard', N'NON_IMPACTING', N'implemented', N'Sales', NULL, @ended, N'implemented', N'system', NULL, NULL);
+EXEC adba.usp_send_due_reports @at_local = '2026-07-06 09:00:00';
+EXEC adba.usp_send_due_reports @at_local = '2026-07-06 09:15:00';
+SET @ok = IIF((SELECT COUNT(*) FROM adba.outbound_message WHERE dedup_key LIKE N'%|CHANGES|2026-07-05|7' AND subject LIKE N'%2 done, 1 failed%' AND body_md LIKE N'%Approved by sam%'
+                 AND body_md LIKE N'%Back up a database: 2 times%' AND CONCAT(body_md, rendered_payload) NOT LIKE N'%secret query text%') = 1, 1, 0);
+EXEC #expect @ok, N'the Monday change report says who approved what, counts routine work, and leaves query text out';
+SET @ok = IIF(EXISTS (SELECT 1 FROM adba.outbound_message WHERE dedup_key LIKE N'%|CHANGES|%' AND ISJSON(rendered_payload) = 1
+                      AND JSON_QUERY(rendered_payload) LIKE N'%Sales &lt;b&gt;{{APP[_]URL} }%'), 1, 0);
+EXEC #expect @ok, N'a name in a report cannot add markup or an address';
+
+UPDATE adba.config SET config_value = N'false' WHERE config_key = N'morning_email_enabled';
+UPDATE adba.config SET config_value = N'0' WHERE config_key = N'change_report_day';
+EXEC adba.usp_send_due_reports @at_local = '2026-07-13 09:00:00';
+SET @ok = IIF(NOT EXISTS (SELECT 1 FROM adba.outbound_message WHERE dedup_key LIKE N'%2026-07-1%'), 1, 0);
+EXEC #expect @ok, N'both reports can be turned off';
+UPDATE adba.config SET config_value = N'true' WHERE config_key = N'morning_email_enabled';
+UPDATE adba.config SET config_value = N'1' WHERE config_key = N'change_report_day';
+
+-- How an approved change turned out.
+DELETE FROM adba.outbound_message;
+UPDATE adba.change_request SET closed_utc = SYSUTCDATETIME();
+EXEC adba.usp_process_notifications; EXEC adba.usp_process_notifications;
+SET @ok = IIF((SELECT COUNT(*) FROM adba.outbound_message WHERE channel = N'EMAIL') = 1 AND NOT EXISTS (SELECT 1 FROM adba.outbound_message WHERE channel = N'PAGER')
+              AND EXISTS (SELECT 1 FROM adba.outbound_message WHERE subject LIKE N'[[]Failed]%Grow a database file%' AND body_md LIKE N'%The disk is full.%'), 1, 0);
+EXEC #expect @ok, N'the outcome of an approved change is sent once, and automatic work is not announced';
+DELETE FROM adba.outbound_message; DELETE FROM adba.change_request; DELETE FROM adba.approval WHERE approval_id = @asked;
+DELETE FROM adba.incident WHERE summary = N'e2e report';
+
 -- An unanswered page is repeated only if it was delivered.
 DECLARE @inc BIGINT;
 INSERT INTO adba.incident (sql_instance, severity, summary, status) VALUES (@inst, N'Critical', N'e2e', N'open');
@@ -691,7 +769,7 @@ DECLARE @mail NVARCHAR (MAX) =
     (SELECT rendered_payload FROM adba.ufn_render_channel_payload(N'EMAIL', N'Warning', N'<a href="http://x">Approve</a>',
         N'db "<img src=x>" & more', N'http://ok/approve', NULL, NULL, N'k'));
 SET @ok = IIF(ISJSON(@mail) = 1
-              AND JSON_VALUE(@mail, N'$.html') LIKE N'<h2>&lt;a href=&quot;http://x&quot;&gt;Approve&lt;/a&gt;</h2>%db &quot;&lt;img src=x&gt;&quot; &amp; more%<a href="http://ok/approve">Approve</a>%'
+              AND JSON_VALUE(@mail, N'$.html') LIKE N'%>&lt;a href=&quot;http://x&quot;&gt;Approve&lt;/a&gt;</td>%db &quot;&lt;img src=x&gt;&quot; &amp; more%<a href="http://ok/approve" style="%">Approve</a>%'
               AND JSON_VALUE(@mail, N'$.subject') = N'<a href="http://x">Approve</a>', 1, 0);
 EXEC #expect @ok, N'an alert email shows markup in a name as text';
 
