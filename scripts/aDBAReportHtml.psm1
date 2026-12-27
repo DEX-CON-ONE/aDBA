@@ -165,10 +165,12 @@ function Get-ReportCheckReading {
     switch ([string]$CanonRef) {
         'B1' { if ($v -ge 9999) { return 'At least one database has no full backup on record.' }; return "Oldest full backup is $n hours old." }
         'B2' { if ($v -ge 9999) { return 'At least one database has no log backup on record.' }; return "Oldest log backup is $n hours old." }
+        'A3' { return "SQL Server wrote $n crash dumps in the last 7 days." }
         'C1' { if ($v -ge 9999) { return 'At least one database has no successful integrity check on record.' }; return "Last clean integrity check was $n days ago." }
         'C2' { return "$n damaged pages recorded." }
         'D2' { return 'Free space on at least one volume is below its limit.' }
-        'G1' { return "$n failed job runs in the last 24 hours." }
+        'D4' { return "Old crash dumps are using $n GB that can be freed." }
+        'G1' { return "$n jobs failed the last time they ran." }
         'H1' { return "$n settings differ from best practice." }
         default { return '' }
     }
@@ -178,14 +180,16 @@ function Get-ReportCheckReading {
 $script:NextSteps = @{
     A1 = 'Check that the SQL Server service is up and read the error log for login failures.'
     A2 = 'List databases that are not ONLINE in sys.databases, then read the error log before changing anything.'
+    A3 = 'Read the error log around each dump time, install the latest cumulative update, and send the newest dump to Microsoft support if it happens again.'
     B1 = 'Find the database with no recent full backup in msdb.dbo.backupset and check its backup job.'
     B2 = 'Check the log backup job for each database in full recovery. If point-in-time restore is not needed, simple recovery may be the right setting.'
     B3 = 'Take a fresh backup with CHECKSUM and test a restore. Do not rely on the damaged one.'
     C1 = 'Schedule DBCC CHECKDB in the next quiet period.'
     C2 = 'Do not run a repair. Confirm you have a good backup, then run DBCC CHECKDB and plan a restore.'
     D1 = 'Check free space and autogrowth for the file, then grow it in a planned step.'
-    D2 = 'See what is using the volume, starting with old backups, then free space or extend it.'
+    D2 = 'See what is using the volume, starting with old backups and crash dumps, then free space or extend it.'
     D3 = 'Find the sessions using the most tempdb and check for long-running transactions.'
+    D4 = 'Approve the clean-up request to delete old dumps. The newest two are kept for diagnosis.'
     E1 = 'Compare the top waits with last week and look for a recent change.'
     E2 = 'Open Query Store and compare the plans of the regressed query.'
     E3 = 'Check max server memory and look for queries with large memory grants.'
@@ -193,7 +197,7 @@ $script:NextSteps = @{
     F2 = 'Read the deadlock graph in the system_health session and share it with the application team.'
     G1 = 'Open the job history in SQL Server Agent and read the message on the failed step.'
     G2 = 'Compare the running time with previous runs and check whether the job is blocked.'
-    H1 = 'Review MAXDOP, cost threshold for parallelism, auto-shrink, auto-close and page verify.'
+    H1 = 'Approve the change request to set MAXDOP, cost threshold, auto-shrink, auto-close and page verify, or set your own values.'
     K1 = 'Plan the certificate renewal before it expires.'
     K2 = 'Decide whether to force encryption. Test client connections first.'
     K3 = 'Request a certificate from your certificate authority.'

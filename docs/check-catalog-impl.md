@@ -3,7 +3,7 @@
 > Implements the authoritative catalog in [`docs/OPERATIONAL_CANON_v1.md`](OPERATIONAL_CANON_v1.md) §1,
 > extended 2026-07 with domains K–N: security defaults, SQL Server 2025 features, patch currency
 > and Fabric mirroring.
-> This is aDBA's **detection brain**: 35 health checks across domains A–N, wired to the
+> This is aDBA's **detection brain**: 37 health checks across domains A–N, wired to the
 > vendored SQLWATCH check engine and (for the adaptive checks) to the ADR-012 dynamic-threshold
 > subsystem. See also ADR-005 (remediation), ADR-006 (proactive loop), ADR-012 (adaptive thresholds).
 
@@ -20,7 +20,7 @@ Read surface: **`adba.vw_check_catalog`** joins both and surfaces the current pe
 dynamic warn/crit (via `adba.vw_metric_threshold`) next to the static guard-rail.
 
 ### Reserved negative check_id range
-Shipped checks use **negative `check_id`s (-101..-135)** so a future SQLWATCH re-vendor — or an
+Shipped checks use **negative `check_id`s (-101..-137)** so a future SQLWATCH re-vendor — or an
 operator authoring positive-id checks — never collides. `dbo.sqlwatch_config_check.check_id` is an
 IDENTITY whose after-insert trigger `trg_sqlwatch_config_check_negative_id` *blocks* manual negative
 inserts (an operator guard). The shipped-check seed is the sanctioned exception: it
@@ -66,22 +66,22 @@ so a shipped row's tier always equals its severity's canonical tier (a tSQLt tes
 | C1 | -106 | worst `LastGoodCheckDbTime` age (d) | static `>7` / `>14` | Warning | Warning | run_checkdb (SAFE_AUTO) |
 | C2 | -107 | `suspect_pages` (823/824/825) count | static `>=1` | **Emergency** | Emergency | repair_corruption (APPROVAL + page) |
 | D1 | -108 | min free-space % in DB files | `db_free_space_pct`, **pinned** 20% / 10% | Critical | Critical | grow_file (APPROVAL) |
-| D2 | -109 | min OS-volume free %, `dm_os_volume_stats` | `volume_free_space_pct`, **pinned** 15% / 7% | Critical | Critical | grow_file (APPROVAL) |
+| D2 | -109 | min OS-volume free %, `dm_os_volume_stats` | `volume_free_space_pct`, **pinned** 15% / 7% | Critical | Critical | — (growing a file would make it worse) |
 | D3 | -110 | tempdb reserved bytes, `dm_db_file_space_usage` | **adaptive** `tempdb_used_bytes` | Warning | Warning | — |
 | E1 | -111 | PAGELATCH wait time, `dm_os_wait_stats` | **adaptive** `wait_rate_pagelatch_ms` | Warning | Warning | — |
 | E2 | -112 | worst avg query elapsed, `dm_exec_query_stats` | **adaptive** `proc_avg_duration_us` | Warning | Warning | clear_single_plan (SAFE_AUTO) |
 | E3 | -113 | Page Life Expectancy, perf counters | **adaptive** `ple_seconds` (floor 300) | Warning | Warning | — |
 | F1 | -114 | longest blocked-task wait (ms), `dm_os_waiting_tasks` | **adaptive** `lead_blocker_seconds` (floor 30000ms) | Warning | Warning | kill_blocker (SAFE_AUTO guarded) |
 | F2 | -115 | deadlock counter, perf counters | **adaptive** `deadlock_rate` | Warning | Warning | — |
-| G1 | -116 | agent-job failures 24h, `sysjobhistory` | static `>=1` | Warning | Warning | retry_job (SAFE_AUTO) |
+| G1 | -116 | jobs whose last run failed, in the last 24h, `sysjobhistory` | static `>=1` | Warning | Warning | retry_job (SAFE_AUTO) |
 | G2 | -117 | longest running job (s), `sysjobactivity` | **adaptive** `job_run_duration_s` | Warning | Warning | — |
-| H1 | -118 | best-practice deviations count (MAXDOP, cost threshold, auto-shrink/close, page-verify) | static `>=1` / `>=3` | Warning | Warning | — (detection-only v1) |
+| H1 | -118 | best-practice deviations count (MAXDOP, cost threshold, auto-shrink/close, page-verify) | static `>=1` / `>=3` | Warning | Warning | fix_config_drift (APPROVAL) |
 | J1 | -119 | worst stats `modification_counter`, `dm_db_stats_properties` | **adaptive** `stats_mod_ratio` | Warning | Warning | update_statistics (SAFE_AUTO) |
 | J2 | -120 | worst index frag %, `dm_db_index_physical_stats` | **adaptive** `index_frag_pct` | Warning | Warning | index_rebuild (APPROVAL) |
 | J3 | -121 | top missing-index `avg_user_impact` | **adaptive** `missing_index_impact` | Info | Info | — (advisory) |
 | K1 | -122 | nearest cert expiry, `master.sys.certificates` | static `>=0.5` / `>=1` (score) | Warning | Warning | — (detection-only) |
-| K2 | -123 | Force Encryption off, `sys.dm_server_registry` | static `>=1` | Warning | Warning | — (detection-only) |
-| K3 | -124 | self-signed TLS cert in use, `sys.dm_server_registry` | static `>=1` | Warning | Warning | — (detection-only) |
+| K2 | -123 | Force Encryption off, `adba.usp_network_encryption` | static `>=1` | Warning | Warning | — (detection-only) |
+| K3 | -124 | self-signed TLS cert in use, `adba.usp_network_encryption` | static `>=1` | Warning | Warning | — (detection-only) |
 | K4 | -125 | weak-auth posture score, SERVERPROPERTY + `sys.sql_logins` | static `>=1` / `>=2` (score) | Warning | Warning | — (detection-only) |
 | L1 | -126 | user DBs off optimized locking, `sys.databases` (**ver17+ gated**) | static `>=0.5` / `>=1` | Info | Info | — (advisory) |
 | L2 | -127 | tempdb RG limits/violations (**ver17+ gated**) | static `>=0.5` / `>=1` | Warning | Warning | — (detection-only) |
@@ -93,6 +93,8 @@ so a shipped row's tier always equals its severity's canonical tier (a tSQLt tes
 | I2 | -133 | Cluster nodes and witnesses not up, `adba.vw_cluster_member` | static `>=1` (count) | Critical | Critical | — (detection-only) |
 | I3 | -134 | Availability group copies partly healthy (1) or unprotected (2), `adba.vw_replica_database` | static `>=1` / `>=2` | Critical | Critical | — (detection-only) |
 | I4 | -135 | Seconds the slowest copy is behind, `adba.vw_replica_database` | static `>300` / `>900` | Warning | Warning | — (detection-only) |
+| A3 | -136 | Crash dumps SQL Server wrote in the last 7 days, `adba.usp_crash_dumps` | static `>=1` / `>=3` (count) | Critical | Critical | — (detection-only) |
+| D4 | -137 | GB of old crash dumps that can be removed, `adba.usp_crash_dumps` | static `>5` / `>20` | Warning | Warning | remove_crash_dumps (APPROVAL) |
 
 ## Test restores (B4)
 
@@ -120,6 +122,15 @@ replayed. Azure SQL Managed Instance is not supported. The copy is always named
 `aDBA_restore_test`; if a database with that name exists that aDBA did not make, it is left alone
 and the run stops.
 
+## Crash dumps (A3 and D4)
+
+SQL Server writes a dump each time it crashes or hits a serious internal error, and never removes
+one. On Linux a single dump can be several GB, so repeated crashes fill the disk. A3 reports new
+dumps: read the error log around the time of each. D4 reports the space old ones use and asks for
+approval to delete them. The clean-up keeps every dump from the last 7 days and the newest two
+of any age. Only `SQLDump<number>.mdmp/.txt/.log` files and, on Linux, `core.sqlservr.<date and
+time>.<process number>` directly in the error log folder count. Dumps sent to another folder are not seen. Managed Instance reads 0.
+
 ## Failover checks (I1 to I4)
 
 They read 0 on a stand-alone server, apart from I1, which also reports restarts there. See
@@ -139,15 +150,12 @@ left out because SQL Server offers no reliable way to detect them — see "Cut /
   `adba.ufn_cert_expiry_score` (unit-tested breach/warn/OK/NULL paths). Scoped to certificates
   bound to an actual endpoint (mirroring/service-broker) or non-`##`-system certs, so it doesn't
   flag internal SQL Server machine certs nobody manages.
-- **K2 Forced encryption off** — reads `SuperSocketNetLib\ForceEncryption` via
-  `sys.dm_server_registry` (the documented DMV surface for network-config registry values,
-  requires VIEW SERVER STATE — already implied by the vendored engine's own permission set).
-  Gated on `SERVERPROPERTY('EngineEdition')` in (1,2,3,4) — box/EC2 editions only. Azure SQL MI
-  (EngineEdition 8) enforces TLS at the platform layer and has no such registry surface, so it
-  reads a clean OK rather than erroring on a missing DMV row.
-- **K3 Self-signed TLS certificate** — same `sys.dm_server_registry` surface,
-  `SuperSocketNetLib\Certificate` blank = no CA-issued cert configured = the auto-generated
-  self-signed cert is in use. Same EngineEdition gate as K2.
+- **K2 Forced encryption off** and **K3 Self-signed TLS certificate** — both read
+  `adba.usp_network_encryption`. On Windows that is `SuperSocketNetLib` in `sys.dm_server_registry`.
+  On Linux that view has no network rows, so it reads `forceencryption` and `tlscert` from
+  `/var/opt/mssql/mssql.conf`. K3 fires when no certificate is set, because SQL Server then uses the
+  self-signed one it made itself. Both run on box and EC2 editions only: Managed Instance enforces
+  TLS at the platform layer. If the settings cannot be read, neither check makes a claim.
 - **K4 Weak authentication mode** — `SERVERPROPERTY('IsIntegratedSecurityOnly')` (mixed-mode) +
   `sys.sql_logins` (built-in `sa`, `principal_id = 1`, enabled), scored via
   `adba.ufn_auth_mode_score` (unit-tested 0/1/2 paths). **Deliberately NOT scored**: `sa`

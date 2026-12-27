@@ -13,7 +13,7 @@ updates stale statistics, retries failed jobs, clears a bad query plan and ends 
 session, each behind its own safety rules. Index rebuilds, file growth and corruption always
 wait for a person. It records every fix it ran, held back or was refused.
 
-It decides what to do from 35 health checks covering backups, corruption, space, blocking,
+It decides what to do from 37 health checks covering backups, corruption, space, blocking,
 failed jobs, indexes, security settings and patching. Start by watching, and hand over more as
 you come to trust it.
 
@@ -98,15 +98,15 @@ fixes run unattended, with backups, CHECKDB and statistics kept to your maintena
 
 ## What it does
 
-**35 health checks across 14 domains** (A to N), each with a severity and, where a safe fix
+**37 health checks across 14 domains** (A to N), each with a severity and, where a safe fix
 exists, an action:
 
 | Domain | What it covers |
 |---|---|
-| A | Instance reachability, database state |
+| A | Instance reachability, database state, SQL Server crashes |
 | B | Backup age (full/log), backup verification, test restores (off until you switch them on) |
 | C | CHECKDB currency, corruption (823/824/825) |
-| D | Database and volume free space, tempdb pressure |
+| D | Database and volume free space, tempdb pressure, space used by crash dumps |
 | E | Wait-stat regression, bad cached plans, memory pressure (PLE) |
 | F | Blocking chains, deadlocks |
 | G | Agent job failures, long-running/hung jobs |
@@ -120,7 +120,7 @@ exists, an action:
 
 Ten checks **learn what is normal for your server** over about 14 days: tempdb, waits, slow
 plans, memory, blocking, deadlocks, long-running jobs, statistics, fragmentation and missing
-indexes. The other 25 use fixed limits, because "no backup in 25 hours" is wrong everywhere.
+indexes. The other 27 use fixed limits, because "no backup in 25 hours" is wrong everywhere.
 Full reference: [`docs/check-catalog-impl.md`](docs/check-catalog-impl.md).
 
 **Every server on one page.** Make one server the central one: the others send it a short signed

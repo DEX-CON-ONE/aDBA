@@ -4,7 +4,7 @@ New here? Read the [project README](../README.md), then the [Quick Start](../QUI
 
 ## Using aDBA
 
-- [What aDBA checks](check-catalog-impl.md): all 35 checks, their thresholds and why they exist
+- [What aDBA checks](check-catalog-impl.md): all 37 checks, their thresholds and why they exist
 - [What aDBA can fix](action-catalog-impl.md): each action, its safety tier and its guards
 - [Notifications and approvals](notification-fabric-impl.md): email, Teams, Slack, Discord, paging, and Linux or Managed Instance setups
 - [Central view](central-view.md): every server on one page, and an alert when one stops reporting

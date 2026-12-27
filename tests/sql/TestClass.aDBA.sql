@@ -89,6 +89,7 @@ BEGIN
         (N'notify_token_ttl_minutes'),
         (N'notify_max_age_minutes'),
         (N'approved_action_max_wait_days'),
+        (N'retry_job_names'),
         (N'outbound_retention_days'),
         (N'metric_sample_retention_days'),
         (N'job_rollup_interval_minutes'), (N'job_fleetwatch_interval_minutes'),
@@ -540,6 +541,8 @@ BEGIN
         (N'kill_blocker',      N'SAFE_AUTO'),
         (N'index_rebuild',     N'APPROVAL'),
         (N'grow_file',         N'APPROVAL'),
+        (N'fix_config_drift',  N'APPROVAL'),
+        (N'remove_crash_dumps', N'APPROVAL'),
         (N'repair_corruption', N'APPROVAL');
 
     -- Missing action?
@@ -572,7 +575,7 @@ BEGIN
     -- requires_window = 1 for these per canon ("within configured window").
     IF EXISTS (SELECT 1 FROM adba.action_catalog
                WHERE action_code IN (N'update_statistics', N'cycle_errorlog', N'run_backup',
-                                     N'run_checkdb', N'index_rebuild')
+                                     N'run_checkdb', N'index_rebuild', N'fix_config_drift')
                  AND requires_window <> 1)
         EXEC tSQLt.Fail 'an in-window action is not flagged requires_window.';
 
@@ -1531,14 +1534,14 @@ CREATE PROCEDURE [aDBATests].[test catalog seeds every canon check A to J]
 AS
 BEGIN
     -- The exact canon sec 1 reference set, plus the 2026-07 catalog extension
-    -- (B4 test restores, domain I failover, K security-defaults, L modern-features posture, M CU currency,
+    -- (A3/D4 crash dumps, B4 test restores, domain I failover, K security-defaults, L modern-features posture, M CU currency,
     -- N Arc/Fabric-mirroring health — docs/check-catalog-impl.md).
     CREATE TABLE #canon (canon_ref VARCHAR(8) NOT NULL PRIMARY KEY);
     INSERT INTO #canon (canon_ref) VALUES
-        ('A1'),('A2'),
+        ('A1'),('A2'),('A3'),
         ('B1'),('B2'),('B3'),('B4'),
         ('C1'),('C2'),
-        ('D1'),('D2'),('D3'),
+        ('D1'),('D2'),('D3'),('D4'),
         ('E1'),('E2'),('E3'),
         ('F1'),('F2'),
         ('G1'),('G2'),
@@ -1571,8 +1574,8 @@ BEGIN
                                  WHERE cc.check_id = m.check_id AND cc.check_id < 0))
         EXEC tSQLt.Fail 'a non-template check_meta row has no negative-id vendored engine row.';
 
-    IF (SELECT COUNT(*) FROM adba.check_meta) <> 35
-        EXEC tSQLt.Fail 'expected exactly 35 shipped catalog checks.';
+    IF (SELECT COUNT(*) FROM adba.check_meta) <> 37
+        EXEC tSQLt.Fail 'expected exactly 37 shipped catalog checks.';
 END;
 GO
 
@@ -1806,7 +1809,7 @@ BEGIN
         JOIN dbo.sqlwatch_config_check cc ON cc.check_id = m.check_id
         WHERE m.canon_ref IN ('K2','K3')
           AND cc.check_query NOT LIKE '%EngineEdition%')
-        EXEC tSQLt.Fail 'K2/K3 must gate on SERVERPROPERTY(EngineEdition) before reading sys.dm_server_registry.';
+        EXEC tSQLt.Fail 'K2/K3 must gate on SERVERPROPERTY(EngineEdition) before reading the network settings.';
 
     -- L1/L2 (sys.databases.is_optimized_locking_on / RG tempdb-space DMV columns) and N1
     -- (sys.databases.is_data_lake_replication_enabled + sys.dm_change_feed_errors) all read a
@@ -3237,7 +3240,7 @@ END;
 GO
 
 -------------------------------------------------------------------------------
--- CM-2 §2.2(a): the ten shipped action codes carry the target-catalog-state mapping.
+-- CM-2 §2.2(a): the twelve shipped action codes carry the target-catalog-state mapping.
 -------------------------------------------------------------------------------
 CREATE PROCEDURE [aDBATests].[test action_catalog impact classification matches CM2 seed table]
 AS
@@ -3258,6 +3261,8 @@ BEGIN
         (N'run_backup',        N'PERFORMANCE_IMPACTING', N'not_applicable', N'standard'),
         (N'run_checkdb',       N'PERFORMANCE_IMPACTING', N'advisory',       N'standard'),
         (N'index_rebuild',     N'SERVICE_AFFECTING',     N'required',       N'normal'),
+        (N'fix_config_drift',  N'PERFORMANCE_IMPACTING', N'advisory',       N'normal'),
+        (N'remove_crash_dumps', N'NON_IMPACTING',        N'not_applicable', N'standard'),
         (N'kill_blocker',      N'SERVICE_AFFECTING',     N'not_applicable', N'emergency'),
         (N'repair_corruption', N'SERVICE_AFFECTING',     N'not_applicable', N'emergency');
 
@@ -4690,5 +4695,40 @@ BEGIN
     EXEC adba.usp_process_notifications;
     SET @n = (SELECT COUNT(*) FROM dbo.sqlwatch_meta_action_queue WHERE action_exec_type = N'ADBA_NOTIFY' AND exec_status IS NULL);
     EXEC tSQLt.AssertEquals 0, @n, N'and goes out when the quiet period ends';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test a full disk is never answered by growing a file]
+AS
+BEGIN
+    IF EXISTS (SELECT 1 FROM adba.check_meta WHERE canon_ref = 'D2' AND action_code IS NOT NULL)
+        EXEC tSQLt.Fail 'D2 (volume nearly full) must not carry an action.';
+    IF NOT EXISTS (SELECT 1 FROM adba.check_meta WHERE canon_ref = 'D4' AND action_code = N'remove_crash_dumps')
+        EXEC tSQLt.Fail 'D4 must offer remove_crash_dumps.';
+    IF NOT EXISTS (SELECT 1 FROM adba.check_meta WHERE canon_ref = 'H1' AND action_code = N'fix_config_drift')
+        EXEC tSQLt.Fail 'H1 must offer fix_config_drift.';
+END;
+GO
+
+CREATE PROCEDURE [aDBATests].[test an unanswered approval expires and its incident closes]
+AS
+BEGIN
+    EXEC tSQLt.FakeTable @TableName = N'adba.approval', @Identity = 0;
+    EXEC tSQLt.FakeTable @TableName = N'adba.incident', @Identity = 0;
+    DECLARE @past DATETIME2 (3) = DATEADD(HOUR, -1, SYSUTCDATETIME()), @later DATETIME2 (3) = DATEADD(HOUR, 1, SYSUTCDATETIME());
+    INSERT INTO adba.incident (incident_id, status) VALUES (1, N'open'), (2, N'open'), (3, N'open'), (4, N'open'), (5, N'open');
+    INSERT INTO adba.approval (approval_id, incident_id, status, expires_utc) VALUES
+        (1, 1, N'pending', @past),                              -- lapsed: closes incident 1
+        (2, 2, N'pending', @past), (3, 2, N'pending', @later),  -- one is still waiting
+        (4, 3, N'approved', @past),                             -- decided: never touched
+        (5, 4, N'pending', @later),
+        (6, 5, N'expired', @past);                              -- expired by a late answer: closes incident 5
+
+    EXEC adba.usp_approval_expire;
+
+    DECLARE @a NVARCHAR (200) = (SELECT STRING_AGG(CONCAT(approval_id, N'=', status), N' ') WITHIN GROUP (ORDER BY approval_id) FROM adba.approval),
+            @i NVARCHAR (200) = (SELECT STRING_AGG(CONCAT(incident_id, N'=', status), N' ') WITHIN GROUP (ORDER BY incident_id) FROM adba.incident);
+    EXEC tSQLt.AssertEqualsString N'1=expired 2=expired 3=pending 4=approved 5=pending 6=expired', @a;
+    EXEC tSQLt.AssertEqualsString N'1=closed 2=open 3=open 4=open 5=closed', @i;
 END;
 GO

@@ -128,7 +128,7 @@ function Invoke-aDBADashboardDecision {
     $hashBytes = [byte[]](Get-TokenHashBytes -Token $minted.Token)
 
     $rowsAffected = Invoke-aDBASqlNonQueryLocal `
-        -Query "UPDATE adba.approval SET token_hash = @h, expires_utc = @e WHERE approval_id = @id AND status = N'pending'" `
+        -Query "UPDATE adba.approval SET token_hash = @h, expires_utc = @e WHERE approval_id = @id AND status = N'pending' AND expires_utc > SYSUTCDATETIME()" `
         -Params @{ h = $hashBytes; e = $minted.ExpiresUtc; id = $ApprovalId }
 
     if ($rowsAffected -eq 0) {

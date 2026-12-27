@@ -12,7 +12,7 @@ Target platform: **SQL Server 2019 and later**, tested on 2019, 2022 and 2025. S
 
 | Area | In the product today | Still design only |
 |---|---|---|
-| Collection and checks | Embedded SQLWATCH collectors, 35 checks in 14 domains, 13 baselined metrics ([check catalogue](check-catalog-impl.md)) | |
+| Collection and checks | Embedded SQLWATCH collectors, 37 checks in 14 domains, 13 baselined metrics ([check catalogue](check-catalog-impl.md)) | |
 | Failover | Restart, failover, cluster node and availability group checks. Backup and CHECKDB work follows the right replica ([guide](CLUSTERS.md)) | Log-shipping latency |
 | Remediation | Action catalogue, tiers, guards, maintenance windows, dispatcher, worker, append-only audit ([remediation engine](remediation-engine-impl.md)) | |
 | Performance loop (§6.2) | Delivered through the check catalogue, adaptive thresholds and the remediation engine | Separate `perf_signal` / `perf_finding` objects |
