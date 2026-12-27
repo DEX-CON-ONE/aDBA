@@ -5383,6 +5383,25 @@ BEGIN
 END;
 GO
 
+CREATE PROCEDURE [aDBATests].[test a fix put off before the windows changed is looked at again]
+AS
+BEGIN
+    DECLARE @n INT, @inst VARCHAR (32) = CONVERT(VARCHAR (32), SERVERPROPERTY('ServerName'));
+    EXEC aDBATests.setup_two_overdue;
+    UPDATE adba.action_catalog SET tier = N'SAFE_AUTO' WHERE action_code IN (N'run_backup', N'run_checkdb');
+    DELETE FROM adba.maintenance_window;
+    -- The window was closed at noon, and has since been moved so that it covers noon.
+    DECLARE @noon DATETIME2 (0) = CONVERT(DATETIME2 (0), SYSDATETIME());
+    INSERT INTO adba.maintenance_window (name, window_type, days_of_week, start_time, end_time, enabled, modified_utc)
+    VALUES (N'all day', N'maintenance', 127, '00:00', '23:59:59', 1, DATEADD(MINUTE, -1, SYSUTCDATETIME()));
+    INSERT INTO adba.remediation_audit (sql_instance, action_code, tier, trigger_ref, outcome, actor, started_utc, completed_utc)
+    VALUES (@inst, N'run_backup', N'SAFE_AUTO', N'chk:B1:first_db', N'deferred', N'system', DATEADD(MINUTE, -10, SYSUTCDATETIME()), DATEADD(MINUTE, -10, SYSUTCDATETIME()));
+    EXEC adba.usp_process_remediations @at_local = @noon;
+    SET @n = (SELECT COUNT(*) FROM adba.change_request WHERE action_code = N'run_backup' AND target_ref = N'first_db');
+    EXEC tSQLt.AssertEquals 1, @n;
+END;
+GO
+
 CREATE PROCEDURE [aDBATests].[test nobody can hide from the setting trail or act as aDBA]
 AS
 BEGIN

@@ -48,7 +48,7 @@ function New-TestHistory {
 $finding = @{ canon_ref = 'B1'; check_name = 'aDBA B1 Full backup age (hours)'; severity = 'Critical'; check_status = 'CRITICAL'; check_value = 60; detects = '<script>alert(1)</script>'; last_evaluated_utc = $now }
 
 Describe 'What aDBA did about a finding' {
-    $columns = 'change_id', 'action_code', 'state', 'trigger_ref', 'closed_utc', 'closed_by', 'closed_note', 'canon_ref'
+    $columns = 'change_id', 'action_code', 'state', 'trigger_ref', 'closed_utc', 'closed_by', 'closed_note', 'canon_ref', 'retry_utc', 'must_wait'
     $done = @{ change_id = 1; action_code = 'run_backup'; state = 'implemented'; trigger_ref = 'chk:B1:Sales'; closed_utc = $now.AddMinutes(1); closed_by = 'system'; canon_ref = 'B1' }
     $frame = @{ NavHtml = ''; ExtraCss = ''; MessageHtml = ''; CanAccept = $false }
 
@@ -64,6 +64,14 @@ Describe 'What aDBA did about a finding' {
     It 'offers no request while a change is open' {
         $open = $done.Clone(); $open['state'] = 'scheduled'; $open['closed_utc'] = [System.DBNull]::Value
         ConvertTo-HealthReportHtml -Data (New-TestReport -Finding $finding) -SqlInstance 'S1' -Brand $brand -Changes (New-TestTable 'c' $columns @($open)) -App $frame | Should Not Match 'Request a backup'
+    }
+    It 'says when it tries again after a failure' {
+        $failed = $done.Clone(); $failed['state'] = 'failed'; $failed['closed_note'] = 'The disk is full.'; $failed['closed_utc'] = $now.AddMinutes(-1); $failed['retry_utc'] = $now.AddMinutes(59)
+        ConvertTo-HealthReportHtml -Data (New-TestReport -Finding $finding) -SqlInstance 'S1' -Brand $brand -Changes (New-TestTable 'c' $columns @($failed)) | Should Match 'The disk is full\. aDBA leaves this database alone until 14 Jan 2026 12:59 UTC'
+    }
+    It 'says that a planned fix runs soon while a window is open' {
+        $planned = $done.Clone(); $planned['state'] = 'planned'; $planned['closed_utc'] = [System.DBNull]::Value; $planned['must_wait'] = $false
+        ConvertTo-HealthReportHtml -Data (New-TestReport -Finding $finding) -SqlInstance 'S1' -Brand $brand -Changes (New-TestTable 'c' $columns @($planned)) | Should Match 'within a few minutes'
     }
     It 'names the jobs that failed' {
         $g1 = $finding.Clone(); $g1['canon_ref'] = 'G1'; $g1['check_value'] = 1

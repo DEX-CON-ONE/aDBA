@@ -24,6 +24,7 @@ BEGIN
     INSERT INTO @take (change_id, approval_id, incident_id, note)
     SELECT cr.change_id, cr.approval_id, cr.incident_id,
            CASE WHEN a.enabled = 0 THEN N'Withdrawn: this fix was switched off.'
+                WHEN a.guard_set IS NOT NULL THEN N'Withdrawn: aDBA may now do this without asking when every safety rule allows it. If one does not, it asks again.'
                 ELSE N'Withdrawn: aDBA may now do this without asking, and will if it is still needed.' END
     FROM adba.change_request cr WITH (UPDLOCK)
     JOIN adba.approval ap WITH (UPDLOCK) ON ap.approval_id = cr.approval_id AND ap.status = N'pending'

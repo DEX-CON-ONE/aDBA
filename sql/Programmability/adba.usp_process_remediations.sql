@@ -108,6 +108,8 @@ BEGIN
            @next_window_h = DATEDIFF(MINUTE, @at_local, DATEADD(MINUTE, @utc_to_local_min, w.next_open_utc)) / 60.0
     FROM adba.ufn_window_resolve(@at_local, NULL, N'instance') w;
     SET @next_window_h = ISNULL(@next_window_h, 100000);   -- no later window is planned
+    -- A fix put off before someone changed the windows is looked at afresh: the new hours may allow it.
+    DECLARE @windows_changed_utc DATETIME2 (3) = ISNULL((SELECT MAX(modified_utc) FROM adba.maintenance_window), '1900-01-01');
 
     -- The breached, action-linked checks to consider this tick. We read the engine's
     -- per-check latest result (dbo.sqlwatch_meta_check) joined to the aDBA sidecar.
@@ -487,7 +489,7 @@ BEGIN
                         AND ra.trigger_ref = CONCAT(N'chk:', @canon_ref, N':', d.name)
                         AND ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
                         AND ( ra.outcome IN (N'success', N'failed')
-                              OR ( ra.outcome = N'deferred'
+                              OR ( ra.outcome = N'deferred' AND ra.started_utc >= @windows_changed_utc
                                    AND ( @window_open = 0
                                          OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(
                                                         DATEADD(MINUTE, @utc_to_local_min, ra.started_utc), NULL, N'instance') w
@@ -542,7 +544,7 @@ BEGIN
                         AND ( ra.outcome = N'failed' AND ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(HOUR, -20, SYSUTCDATETIME())
                               OR ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
                                  AND ( ra.outcome = N'success'
-                                       OR ra.outcome = N'deferred'
+                                       OR ra.outcome = N'deferred' AND ra.started_utc >= @windows_changed_utc
                                           AND ( @window_open = 0
                                                 OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(
                                                                DATEADD(MINUTE, @utc_to_local_min, ra.started_utc), NULL, N'instance') w
@@ -732,7 +734,7 @@ BEGIN
                   AND ISNULL(ra.completed_utc, ra.started_utc) > DATEADD(MINUTE, -@reopen_after_min, SYSUTCDATETIME())
                   -- a deferral made while no window was open stops counting once one opens
                   AND ( ra.outcome = N'success'
-                        OR ( ra.outcome = N'deferred'
+                        OR ( ra.outcome = N'deferred' AND ra.started_utc >= @windows_changed_utc
                              AND ( @window_open = 0
                                    OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(
                                                   DATEADD(MINUTE, @utc_to_local_min, ra.started_utc), NULL, N'instance') w

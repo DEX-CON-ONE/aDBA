@@ -52,27 +52,39 @@ ORDER BY m.canon_ref, r.check_id, r.day_utc;
 '@
 
 
-# What aDBA did in the last week, or plans, about each check. A fix that waits for its window has
-# no change request yet, only 'deferred' rows in the audit.
+# What aDBA did in the last week, or plans, about each check, and what people asked for. A fix that
+# waits for its window has no change request yet, only 'deferred' rows in the audit. After a failed
+# backup or integrity check, adba.usp_process_remediations leaves that database alone for a while.
 $script:CheckChangesQuery = @'
 SET NOCOUNT ON;
 WITH c AS
 (
-    SELECT cr.change_id, cr.action_code, cr.state, cr.trigger_ref, cr.closed_utc, cr.closed_by, cr.closed_note, seen_utc = cr.modified_utc
+    SELECT cr.change_id, cr.action_code, cr.state, cr.trigger_ref, cr.closed_utc, cr.closed_by, cr.closed_note, seen_utc = cr.modified_utc,
+           manual_ref = CASE WHEN cr.trigger_ref NOT LIKE N'manual:%' THEN NULL
+                             WHEN cr.action_code = N'run_backup' THEN CASE WHEN JSON_VALUE(cr.params, N'$.backup_type') = N'log' THEN N'B2' ELSE N'B1' END
+                             WHEN cr.action_code = N'run_checkdb' THEN N'C1' WHEN cr.action_code = N'update_statistics' THEN N'J1'
+                             WHEN cr.action_code = N'index_rebuild' THEN N'J2' WHEN cr.action_code = N'grow_file' THEN N'D1' END,
+           retry_utc = CASE WHEN cr.state = N'failed' AND cr.trigger_ref LIKE N'chk:%' THEN
+                            CASE cr.action_code WHEN N'run_checkdb' THEN DATEADD(HOUR, 20, cr.closed_utc)
+                                                WHEN N'run_backup' THEN DATEADD(MINUTE, ISNULL(TRY_CONVERT(INT, (SELECT config_value FROM adba.config
+                                                     WHERE config_key = N'remediation_reopen_after_minutes')), 60), cr.closed_utc) END END,
+           must_wait = CONVERT(BIT, NULL)
     FROM adba.change_request cr
-    WHERE cr.trigger_ref LIKE N'chk:%' AND (cr.closed_utc IS NULL OR cr.closed_utc > DATEADD(DAY, -7, SYSUTCDATETIME()))
+    WHERE (cr.trigger_ref LIKE N'chk:%' OR cr.trigger_ref LIKE N'manual:%') AND (cr.closed_utc IS NULL OR cr.closed_utc > DATEADD(DAY, -7, SYSUTCDATETIME()))
     UNION ALL
-    SELECT NULL, p.action_code, N'planned', p.trigger_ref, NULL, NULL, NULL, p.last_utc FROM
+    SELECT NULL, p.action_code, N'planned', p.trigger_ref, NULL, NULL, NULL, p.last_utc, NULL, NULL, w.must_wait FROM
     (
         SELECT ra.action_code, ra.trigger_ref, last_utc = MAX(ra.started_utc)
         FROM adba.remediation_audit ra
         WHERE ra.outcome = N'deferred' AND ra.trigger_ref LIKE N'chk:%' AND ra.started_utc > DATEADD(DAY, -1, SYSUTCDATETIME())
         GROUP BY ra.action_code, ra.trigger_ref
     ) p
+    CROSS APPLY adba.ufn_approved_action_wait(
+        (SELECT action_code = p.action_code FOR JSON PATH, WITHOUT_ARRAY_WRAPPER), @@SERVERNAME, CONVERT(DATETIME2(0), SYSDATETIME())) w
     WHERE NOT EXISTS (SELECT 1 FROM adba.change_request x
                       WHERE x.action_code = p.action_code AND x.trigger_ref = p.trigger_ref AND (x.closed_utc IS NULL OR x.requested_utc >= p.last_utc))
 )
-SELECT c.*, canon_ref = LEFT(r.ref, CHARINDEX(N':', r.ref + N':') - 1)
+SELECT c.*, canon_ref = COALESCE(c.manual_ref, LEFT(r.ref, CHARINDEX(N':', r.ref + N':') - 1))
 FROM c CROSS APPLY (SELECT ref = SUBSTRING(c.trigger_ref, 5, 256)) r
 ORDER BY CASE WHEN c.closed_utc IS NULL THEN 0 ELSE 1 END, c.seen_utc DESC;
 '@

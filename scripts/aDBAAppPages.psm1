@@ -336,7 +336,7 @@ function ConvertTo-aDBAAppChangePage {
         & $add (Get-FormHtml -App $App -Action '/changes/cancel' -Body ((Get-HiddenHtml 'id' $c['change_id']) +
             '<label class="f" for="reason">Stop it before it starts</label><input class="wide" id="reason" name="reason" maxlength="1000" placeholder="Reason (optional)"><div class="forms"><button type="submit" class="deny">Cancel this change</button></div>'))
     }
-    & $add '</div><h2>What happened</h2><div class="panel scroll"><table><thead><tr><th>When (UTC)</th><th>What</th><th>Who</th></tr></thead><tbody>'
+    & $add '</div><h2>What happened</h2><div class="panel scroll"><table class="story"><thead><tr><th>When (UTC)</th><th>What</th><th>Who</th></tr></thead><tbody>'
 
     $events = [System.Collections.Generic.List[object]]::new()
     $addEvent = { param($at, $what, $who, $more) $events.Add([pscustomobject]@{ At = [datetime]$at; What = $what; Who = $who; More = $more }) }

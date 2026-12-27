@@ -281,11 +281,17 @@ function Get-ReportChangeLine {
     $word = ''; $after = ''
     switch ([string]$Row['state']) {
         'awaiting_approval' { $word = 'Waiting for a decision' }
-        'planned' { $word = 'Planned'; $after = ', in the next maintenance window' }
+        'planned' {
+            $word = 'Planned'; $after = ', in the next maintenance window'
+            if ("$(Get-ReportField -Row $Row -Name 'must_wait')" -in 'False', '0') { $after = ', within a few minutes' }
+        }
         'scheduled' { $word = 'Scheduled'; $after = '.' }
         'implementing' { $word = 'Running now' }
         'implemented' { $word = 'Done' + $ago }
-        'failed' { $word = 'Failed' + $ago; if ($note) { $after = '. ' + $note } }
+        'failed' { $word = 'Failed' + $ago; if ($note) { $after = '. ' + $note }
+            $retry = Get-ReportField -Row $Row -Name 'retry_utc'
+            if ($null -ne $retry -and [datetime]$retry -gt $Now) { $after = $after.TrimEnd('.') + '. aDBA leaves this database alone until ' + (Format-ReportTime -Value $retry) + ' UTC, and then tries again if it is still needed' }
+        }
         'rejected' { $word = 'Denied' + $ago; if ($by) { $after = ' by ' + (Get-ReportHtmlText -Value $by) } }
         'cancelled' { $word = (Get-ReportCancelWord -Note $note) + $ago; $note = $note -replace '^(Not needed|Withdrawn): ', ''; if ($note) { $after = '. ' + $note } }
         default { $word = [string]$Row['state'] }
