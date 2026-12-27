@@ -28,7 +28,7 @@ and ADR-010 (security model).
                                     adba.outbound_message ───────────────────▶   no secret) → exec_status
                                                                                - durable retry / dedup
 
- human clicks magic-link ──▶ Start-aDBAApprovalEndpoint.ps1 (tiny HTTP listener)
+ human clicks magic-link ──▶ Start-aDBAApp.ps1 (the app, a small HTTP listener)
                               - verify HMAC + expiry (constant-time), single-use
                               - adba.usp_approval_decide(token_hash) → flip + re-enqueue REMEDIATE
                               - remediation worker executes the approved allowlisted action
@@ -51,7 +51,7 @@ and ADR-010 (security model).
 | File | Role |
 |---|---|
 | `Send-aDBANotifications.ps1` | the signed sender (the `aDBA - Notify` Agent job step) |
-| `Start-aDBAApprovalEndpoint.ps1` | the tiny magic-link approval HTTP listener |
+| `Start-aDBAApp.ps1` | the app, which also answers the links in alerts. `Start-aDBAApprovalEndpoint.ps1` is its former name and still works |
 | `aDBANotifySecrets.psm1` | local secret-store loader (env / JSON / defaults) |
 | `aDBAMagicLink.psm1` | mint / verify / hash magic-link tokens (HMAC, constant-time) |
 | `notify.secrets.example.json` | the gitignored secret-store template (NO real secrets) |
@@ -214,20 +214,23 @@ forge a valid link (you'd need the HMAC key, which is not in the DB).
 - **`aDBA - Escalation`** — runs `adba.usp_escalation_tick`.
 - **`aDBA - Digest`** — daily; runs `adba.usp_build_digest`.
 
-Run the **approval endpoint** as a Windows Service / Scheduled Task:
+Run **the app** as a Windows Service / Scheduled Task:
 ```
-pwsh -File scripts/Start-aDBAApprovalEndpoint.ps1 -Prefix http://localhost:8615/ -SqlInstance <inst>
+pwsh -File scripts/Start-aDBAApp.ps1 -Prefix http://localhost:8615/ -SqlInstance <inst>
 ```
-Both the endpoint and the Notify job's sender step must see the **same HMAC key** in their
-local secret store.
+For links in alerts, the app and the Notify job's sender step must see the **same HMAC key** in
+their local secret store. Without a key the app still works, and alerts link to its Changes page.
 
-- **Approvers:** add each person with `scripts/Set-aDBAApprover.ps1 -Name <name>` on that machine.
+- **People:** add each person with `scripts/Set-aDBAApprover.ps1 -Name <name>` on that machine. They
+  can decide, request and cancel changes. With `-Role admin` they can also change settings and accept risks.
   Accounts are kept in `approvers.json` beside the scripts (or `ADBA_APPROVERS_PATH`), never in the
-  database. A session ends after 30 minutes idle or 8 hours, and restarting the endpoint signs
+  database. A session ends after 30 minutes idle or 8 hours, and restarting the app signs
   everyone out. Emailed links work without an account.
-- **Database rights:** give the endpoint's login the `adba_approver` role and nothing else.
-- **Other machines:** the endpoint has no TLS. Put a reverse proxy with TLS in front, and set
-  `approval.baseUrl` to the `https` address. Start the endpoint with
+- **Database rights:** give the app's login the roles `adba_reader`, `adba_approver` and
+  `adba_operator` in the aDBA database, `VIEW SERVER STATE`, and `SELECT` on `msdb.dbo.backupset`.
+  Leave out `adba_operator` to make the Settings page read-only for everyone.
+- **Other machines:** the app has no TLS. Put a reverse proxy with TLS in front, and set
+  `approval.baseUrl` to the `https` address. Start the app with
   `-ClientAddressHeader X-Forwarded-For` if the proxy adds the visitor's address there (most do),
   so that wrong passwords lock that address and not everybody.
 

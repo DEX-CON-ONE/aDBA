@@ -18,7 +18,12 @@ The DACPAC ships these database roles (`sql/Security/Roles.adba.sql`). None can 
 | `adba_service` | The detection jobs | Read `adba` and `dbo`; run the jobs' procedures; write `adba.metric_baseline` |
 | `adba_reader` | Reports and dashboards | Read `adba` and `dbo`; run `adba.usp_health_report`, for which the login also needs `VIEW SERVER STATE` |
 | `adba_sender` | `Send-aDBANotifications.ps1` | Read `adba`; update `adba.outbound_message` and the link hash on `adba.approval` |
-| `adba_approver` | `Start-aDBAApprovalEndpoint.ps1` | Read `adba`; update the link hash; run `adba.usp_approval_decide` |
+| `adba_approver` | `Start-aDBAApp.ps1` | Read `adba`; update the link hash; decide, request and cancel changes |
+| `adba_operator` | `Start-aDBAApp.ps1`, Settings page | Run the procedures that change settings, windows, routes, checks, the mode and accepted risks. Each one checks its values, and the tables themselves stay read-only |
+
+The app's login needs both, and `adba_reader`. The person's name comes from the app, so whoever
+holds that login could write another name; `adba.remediation_audit` therefore also records the SQL
+login. Settings that decide where files or links go are not in the app.
 
 `Install-aDBA.ps1 -LeastPrivilege` creates the login `aDBA_jobs`: disabled, with a random password
 nobody keeps. It owns the detection jobs, so SQL Server Agent runs them as that login. Besides
@@ -42,7 +47,7 @@ The switch is opt-in.
 - This is the concrete reason the central-repo's `sql_user`/`sql_secret` columns are **dropped** (ADR-002/003). `adba.instance` stores only an `hmac_key_id` *reference*, not the key.
 
 ### Transport / surface
-- **Outbound-only** from the SQL engine (ADR-004): no inbound HTTP on the engine; the approval endpoint is a separate tiny service.
+- **Outbound-only** from the SQL engine (ADR-004): no inbound HTTP on the engine; the app is a separate small service.
 - **CLR/Trustworthy removed** (ADR-002): dropping the empty CLR proc → `Trustworthy=OFF`, no `UNSAFE` assembly. Free posture win.
 - Reject `xp_cmdshell` and SQLCLR HTTP.
 

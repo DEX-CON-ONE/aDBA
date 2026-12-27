@@ -50,4 +50,11 @@ Per action: instance, `action_code`, tier, trigger (check/finding id), before/af
 - Tight, auditable blast radius; corruption and DDL never unattended.
 
 ## Resolved points (2026-06-27)
-- **Kill-blocker default:** ship default = **SAFE-AUTO behind the full guard set** (guarded auto-kill **on** out of the box, unless you install with `-DetectionOnly`). Operators can downgrade to APPROVAL via `adba.config`/the action-catalog `tier` if they want it gated. The full guard set (app-allowlist + small-rollback + victim-count) still applies before any auto-kill.
+- **Kill-blocker default:** ship default = **SAFE-AUTO behind the full guard set** (guarded auto-kill **on** out of the box, unless you install with `-DetectionOnly`). Operators can downgrade to APPROVAL via `adba.config`/the action-catalog `tier` if they want it gated. The full guard set (app-allowlist + small-rollback + victim-count) still applies before any auto-kill. The app allowlist ships empty, so in practice aDBA asks a person until someone lists a program.
+
+## Update: the app (2026-12-27)
+- **The mode** is changed only through `adba.usp_set_remediation_mode`, which moves the allowlisted actions between tiers with it. `action_catalog.auto_allowed` marks that allowlist, and no setting, in the app or the scripts, makes any other action automatic.
+- **A person may request** a backup, CHECKDB, statistics update, index rebuild or file growth (`adba.usp_change_raise`). It always needs an approval, in every mode, and then takes the same windows, worker and audit.
+- **A refused change** is not proposed again for the same target for `refused_change_pause_days` (7). Other targets are not held up by it.
+- **An accepted risk** (`adba.risk_acceptance`) stops alerts, scoring and fixes for one check until a date. Emergency checks cannot be accepted, and a warning that turns critical counts again.
+- **File growth** leaves room on the disk: `backup_min_free_mb`, or a tenth of a smaller disk.

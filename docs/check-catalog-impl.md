@@ -271,7 +271,8 @@ surface to report on, and the shipped queries reflect that as OK rather than "no
 The dispatcher `adba.usp_remediation_dispatch` resolves tier, window, and guards. SAFE-AUTO actions
 run unattended inside a maintenance window behind their guard set; a guard failure **downgrades** to
 APPROVAL. The kill-blocker guard set is `app_allowlist, small_rollback, victim_count, not_system`
-(Decision D2: guarded kill-blocker on by default). `repair_corruption` is APPROVAL-only and always
+(Decision D2: guarded kill-blocker on by default). The list of allowed programs ships empty, so
+aDBA asks a person until you add one. `repair_corruption` is APPROVAL-only and always
 pages a human (never auto-repair).
 
 ## Adaptive baseline metrics

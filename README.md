@@ -86,11 +86,12 @@ cd ./aDBA/adba-*
 
 **Keep `-DetectionOnly` in the command.** With it, aDBA checks and alerts, and fixes nothing
 by itself. Without it, a new install starts in `auto_within_windows`: backups, CHECKDB and
-statistics updates can run from 01:00 to 05:00 server time, and a failed job retry, clearing
-one bad plan or ending a blocking session can happen at any time, behind safety tests.
+statistics updates can run from 01:00 to 05:00 server time, and retrying a failed aDBA job or
+clearing one bad plan can happen at any time, behind safety tests. It ends a blocking session by itself only
+for programs you have listed, and otherwise asks.
 
 In watch-only mode, each fix it *would* have made is recorded as `blocked`. When
-you're ready, `Set-aDBAConfig.ps1 -RemediationMode` moves you up a ladder — `detect_only`
+you're ready, the app's Settings page or `Set-aDBAConfig.ps1 -RemediationMode` moves you up a ladder — `detect_only`
 → `approval` (a human clicks a link before anything runs) → `auto_within_windows` (safe
 fixes run unattended, with backups, CHECKDB and statistics kept to your maintenance window).
 
@@ -131,17 +132,29 @@ summary, and it alerts you when one stops reporting. Setup: [`docs/central-view.
 | Tier | Behaviour |
 |---|---|
 | **SAFE_AUTO** | Runs automatically once you allow it. Backups, CHECKDB and statistics wait for an open maintenance window; the rest must pass their guards |
-| **APPROVAL** | A person approves from an emailed link or the approvals page before anything runs. Fixes that need a maintenance window, such as an index rebuild, then wait for one |
-| **Guarded emergency** | e.g. killing a confirmed lead blocker — guard-governed, never window-gated, always audited |
+| **APPROVAL** | A person approves from an emailed link or in the app before anything runs. Fixes that need a maintenance window, such as an index rebuild, then wait for one |
+| **Guarded emergency** | e.g. ending a session that blocks others: guard-governed, never window-gated, always audited. It asks a person until you list the programs it may disconnect |
 
-**See it as a page.** `scripts/Export-aDBAReport.ps1` writes one server's score, findings and
+**One page to run it from.** `scripts/Start-aDBAApp.ps1` starts the aDBA app for one server:
+
+- **Health**: the score, each finding with what aDBA is doing about it, and when every database
+  was last backed up and checked for corruption. A finding you can live with can be accepted for
+  a while, with a reason.
+- **Changes**: what waits for your decision, with the facts it is based on, then what is scheduled
+  and what has finished. You can request a change yourself, such as a backup or an index rebuild,
+  and cancel one that has not started.
+- **Activity**: what aDBA did, who decided, and who changed which setting.
+- **Settings**: what aDBA may do by itself, maintenance windows, quiet periods, checks, alerts and
+  limits.
+
+People sign in by name, and every decision and setting is recorded with that name. Put the app
+behind a proxy with TLS before opening it to other machines.
+[Start it in two commands](QUICKSTART.md#5-open-the-app).
+
+**Reports as files.** `scripts/Export-aDBAReport.ps1` writes one server's score, findings and
 fixes to a single HTML file. `scripts/Export-aDBAFleetReport.ps1` puts every server you list on
 one page, worst first, and shows a server it cannot reach instead of hiding it. How to run
-both: [QUICKSTART, step 7](QUICKSTART.md#7-day-2-your-daily-picture).
-
-**Approve from a browser.** `scripts/Start-aDBAApprovalEndpoint.ps1` serves the approvals page.
-Approvers sign in by name, and each decision records who made it. Put it behind a proxy with TLS
-before opening it to other machines.
+both: [QUICKSTART, step 8](QUICKSTART.md#8-day-2-your-daily-picture).
 
 **Notifications** on Email, Microsoft Teams, Slack and Discord (plus PagerDuty for
 paging) — each channel is independent; one with no secret configured is skipped, never fatal.
@@ -152,9 +165,8 @@ reported when the period ends.
 
 **Change windows for formal environments, off by default.** You can register your
 applications and environments, and give each one its own maintenance windows and blackout
-dates. Every fix is recorded in an audit trail with its impact and change class. Raising
-change requests, and connecting to ServiceNow, Jira or Azure DevOps, is planned and not
-available yet. Details: [`docs/CHANGE_MANAGEMENT.md`](docs/CHANGE_MANAGEMENT.md).
+dates. Every change that needs a decision has a record with its reason, risk, decision and result.
+Connecting to ServiceNow, Jira or Azure DevOps is planned and not available yet. Details: [`docs/CHANGE_MANAGEMENT.md`](docs/CHANGE_MANAGEMENT.md).
 
 ---
 

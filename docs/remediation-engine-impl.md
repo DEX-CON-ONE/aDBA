@@ -7,7 +7,7 @@ the action for the async **worker** or open a magic-link **approval** for a huma
 **never executing inline at dispatch**. It implements ADR-005 (tiering / windows /
 guards / reversibility / audit) and ADR-008 (approval + incident).
 
-**Scope: the engine structure.** The ten shipped actions, their guards and their T-SQL
+**Scope: the engine structure.** The twelve shipped actions, their guards and their T-SQL
 templates are described in [action-catalog-impl.md](action-catalog-impl.md), and the agreed
 SAFE-AUTO line is in [OPERATIONAL_CANON_v1.md](OPERATIONAL_CANON_v1.md) §2.
 
@@ -26,11 +26,14 @@ actionable approval notification). No CLR, TRUSTWORTHY OFF. Everything is idempo
 | Table (append-only) | `adba.remediation_audit` | Every attempt: instance, action, tier, `trigger_ref`, before/after snapshot, `window_id`, `guard_results` (JSON), `approval_id`, `outcome` (success\|failed\|deferred\|blocked), `error_text`, `actor`, started/completed UTC. |
 | Table | `adba.incident` | Open issue requiring tracking/decision (ADR-008): instance, severity (Info\|Warning\|Critical\|Emergency), summary, open/closed lifecycle. |
 | Table | `adba.approval` | Magic-link approval: `token_hash` (one-way **hash reference**, NOT the token), `single_use`, `expires_utc`, status (pending\|approved\|rejected\|expired\|consumed), approver, decided_utc. |
+| Table | `adba.change_request` | One row per change, from request to result: who asked and why, target, risk, state, who decided. The app's Changes page. |
 | Table (config) | `adba.guard_definition` | Guard registry: `guard_name`, `guard_kind` (scalar_fn\|allowlist\|threshold), `config_json` tunables. Kill-blocker decomposes into `small_rollback` / `app_allowlist` / `victim_count` / `not_system`. |
 | Function (scalar) | `adba.ufn_guard_small_rollback` | PASS iff the blocker's open-tran log footprint ≤ threshold; **fail-safe** (returns 0) on any NULL/uncertainty. Deterministic + unit-testable. |
 | Function (inline TVF) | `adba.ufn_window_is_open` | Is any enabled window open at a given server-local instant? (same-day + overnight wrap). Instant passed in for testability. |
 | Procedure | `adba.usp_guard_evaluate` | Runs an action's `guard_set`; returns `@all_passed` + `@results_json` audit. Any guard that fails or cannot be evaluated routes the action to APPROVAL (**fail-safe**). |
 | Procedure | `adba.usp_remediation_dispatch` | The decision point (below). Resolves tier → window → guards; enqueues or opens approval; audits. Never executes inline. |
+| Procedure | `adba.usp_change_open` | Turns a dispatch or a person's request into a change: queues it, or opens the incident and approval. |
+| Procedure | `adba.usp_change_raise` / `adba.usp_change_cancel` | A person asks for a change (it always needs approval), or cancels one that has not started. |
 | Procedure | `adba.usp_remediation_worker` | The async queue consumer (below): claim → resolve template → guarded exec (try/catch) → before/after + outcome audit → close queue item. |
 | Seed | `Scripts/PostDeploy/Seed.RemediationEngine.sql` | Idempotent MERGE seeding the actions, their guards and one default window. |
 

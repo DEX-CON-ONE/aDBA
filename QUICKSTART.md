@@ -85,7 +85,7 @@ the platform/edition/Agent into `adba.config`, and creates the ten idempotent
 `-DetectionOnly` is the safety default for a first install: aDBA **observes and
 alerts only** — every auto-fix it *would* have taken is recorded as `blocked` in the
 audit trail instead of executing. **Without the switch, a new install starts with safe
-auto-fixes switched on.** Keep it for now and turn fixes on later, in step 6.
+auto-fixes switched on.** Keep it for now and turn fixes on later, in step 7.
 
 Useful:
 
@@ -125,7 +125,27 @@ Honest cold-start note: the **static** checks (backups, corruption, config drift
 failures, disk space) report immediately. The **adaptive** checks (PLE, wait rates,
 performance regression) mature over ~14 days as baselines build.
 
-## 5. Configure
+## 5. Open the app
+
+Add yourself, on the machine that will run the app. The admin role may change settings; without
+`-Role`, a person may only decide on changes and request them:
+
+```powershell
+./scripts/Set-aDBAApprover.ps1 -Name asmith -Role admin      # asks for a password of 12 characters or more
+./scripts/Start-aDBAApp.ps1 -SqlInstance 'HOST\INSTANCE'     # then open http://localhost:8615/
+```
+
+It shows health, changes that wait for a decision, what aDBA did, and the settings. It runs until you
+press Ctrl-C. To keep it running, and which rights to give its account, see
+[Run the app](docs/notification-fabric-impl.md#5-operational-install).
+
+To let people open it from other machines, put a reverse proxy with TLS in front of it and set
+`approval.baseUrl` in `notify.secrets.json` to the `https` address.
+
+## 6. Configure
+
+Everyday settings are on the app's Settings page. Everything, including pins and backup
+folders, can be scripted too.
 
 Everything is data in the database, and every key is self-describing — `-Show config`
 prints descriptions straight from `adba.config`:
@@ -154,7 +174,7 @@ Change things (every write supports `-WhatIf`):
 ./scripts/Set-aDBAConfig.ps1 -SqlInstance 'HOST\INSTANCE' -Window 'Default nightly' -WindowEnabled $false
 ```
 
-## 6. Turn on auto-fix (when you're ready)
+## 7. Turn on auto-fix (when you're ready)
 
 The posture ladder, least to most autonomous:
 
@@ -173,31 +193,20 @@ In `auto_within_windows`, the window-gated actions (update statistics, cycle err
 backup, CHECKDB) only run inside an **enabled maintenance window** (the shipped
 'Default nightly' window is 01:00-05:00 server-local); the reactive actions
 (retry a failed job, clear one bad plan, kill a runaway blocker) are gated by guards
-instead. Everything is audited in `adba.remediation_audit` either way.
+instead. aDBA ends a blocking session by itself only when its program is on your list (Settings,
+"Programs aDBA may disconnect"). The list starts empty, so until then it asks. Everything is audited
+in `adba.remediation_audit` either way.
 
-In `approval` mode, decide from the emailed link or from the approvals page. The page needs
-`hmac.signingKey` set in `notify.secrets.json` (step 8):
-
-```powershell
-./scripts/Start-aDBAApprovalEndpoint.ps1 -SqlInstance 'HOST\INSTANCE'   # then open http://localhost:8615/approvals
-```
-
-People sign in to that page by name. Add each approver first, on the machine that runs it:
-
-```powershell
-./scripts/Set-aDBAApprover.ps1 -Name asmith      # asks for a password of 12 characters or more
-```
-
-To let people open it from other machines, put a reverse proxy with TLS in front of it and set
-`approval.baseUrl` in `notify.secrets.json` to the `https` address. Opening an emailed link shows
-what will happen; nothing is decided until you press the button on that page.
+Decide on the app's Changes page, or from the link in an alert. Emailed links need
+`hmac.signingKey` set in `notify.secrets.json` (step 9). Opening one shows what will happen;
+nothing is decided until you press the button on that page.
 
 An approved fix runs within about a minute, unless its action needs a maintenance window
 (`index_rebuild` does). Then it waits for the next one, and the page says when that is. If none
 opens within 8 days (`approved_action_max_wait_days`) the approval lapses.
 
 Prerequisite for backups: `run_backup` needs `adba.config` key `backup_destination`.
-The installer auto-probes the instance default backup path; verify it (step 5) or set
+The installer auto-probes the instance default backup path; verify it (step 6) or set
 it explicitly before relying on auto-backup.
 
 A failed Agent job is started again only if that is safe: aDBA's own jobs are, and so is any job
@@ -221,7 +230,10 @@ What it does with backups:
   restore to the start of that period. Files from other tools, and files aDBA wrote before
   this clean-up existed, are never deleted.
 
-## 7. Day 2: your daily picture
+## 8. Day 2: your daily picture
+
+The app's Health page shows this at any time. The same picture is available as a procedure and a
+file, for a schedule or a script.
 
 Once aDBA has been running for a day, the whole operational picture — health score,
 open findings, what got fixed overnight, what's waiting on you, and whether the
@@ -277,7 +289,7 @@ the day's Info-tier notices — the digest **is** the daily report. It arrives o
 day even on a quiet day with nothing else to say, so "still green" is itself a fact
 you get told, not something you have to go looking for.
 
-## 8. Notifications (optional)
+## 9. Notifications (optional)
 
 Copy `scripts/notify.secrets.example.json` to `scripts/notify.secrets.json` **on the
 SQL Server host** and fill in only the channels you use (SMTP, Teams/Slack/Discord
@@ -296,7 +308,7 @@ alerts wait in the queue until you run the sender beside the server. The command
 
 Alerts older than four hours are never sent one by one: they arrive as one summary per channel.
 
-## 9. Troubleshooting — the three most likely failures
+## 10. Troubleshooting — the three most likely failures
 
 1. **`sqlpackage was not found`** — fix ONE of: `dotnet tool install -g
    microsoft.sqlpackage` (needs .NET SDK); or download the standalone zip from

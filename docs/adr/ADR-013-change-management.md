@@ -1,8 +1,9 @@
 # ADR-013 — Enterprise Change Management (D9): native RFC, app/environment awareness, impact-classed scheduling, ITSM adapters
 
 - **Status:** Accepted 2026-07-04. **Partly implemented:** the schema, impact classes, application
-  registry, scoped windows, blackouts and metric views have shipped. The change-request
-  workflow and the ITSM connectors have not (see `CHANGE_MANAGEMENT.md`, "Implementation status")
+  registry, scoped windows, blackouts and metric views have shipped. A change request is
+  written for every change, and people can raise their own. The `change_managed` mode, validation and
+  the ITSM connectors have not shipped (see `CHANGE_MANAGEMENT.md`, "Implementation status")
 - **Date:** 2026-07-04
 - **Drives:** requirement D9 (enterprise change management)
 - **Depends on:** ADR-003 (fleet topology, HMAC push, linked-server ban), ADR-004/ADR-011 (external-runner seam), ADR-005 (remediation tiering, defer-not-skip, deadline-escalate), ADR-006 (verify re-sample loop), ADR-007 (notification fabric), ADR-008 (approval/magic-link), ADR-010 (no secrets in DB)

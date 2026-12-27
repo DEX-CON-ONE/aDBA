@@ -19,7 +19,8 @@ Target platform: **SQL Server 2019 and later**, tested on 2019, 2022 and 2025. S
 | Notifications and approvals | Email, Teams, Slack, Discord and pager delivery, magic-link approvals, escalation ([notification fabric](notification-fabric-impl.md)) | |
 | Fleet (§3.2, §5) | Each instance is self-sufficient. A central node collects signed summaries, shows every server on one page and alerts when one stops reporting ([central view](central-view.md)) | On-demand drill-down from the central node, sending every server's alerts from the central node, enrolment by approval link |
 | Install and update | `Install-aDBA.ps1` installs, and upgrades when re-run with a newer DACPAC | Self-update job |
-| Security (§9) | No secrets in the database, no CLR, `TRUSTWORTHY OFF`, single-use expiring approval links, sign-in for approvers, database roles, and a limited login for detection jobs with `-LeastPrivilege` | A separate role for the remediation worker, whose job runs as an administrator, and code signing: the design calls the sender "signed", but the scripts in this repository carry no signature, so sign them with your own certificate if your policy needs it |
+| The app | Health, changes, activity and settings for one server, with named sign-in ([Quick Start](../QUICKSTART.md#5-open-the-app)) | One app for every server; the [central view](central-view.md) is read-only |
+| Security (§9) | No secrets in the database, no CLR, `TRUSTWORTHY OFF`, single-use expiring approval links, sign-in and roles for people, database roles, and a limited login for detection jobs with `-LeastPrivilege` | A separate role for the remediation worker, whose job runs as an administrator, and code signing: the design calls the sender "signed", but the scripts in this repository carry no signature, so sign them with your own certificate if your policy needs it |
 
 Some objects shipped under different names from the ones used in the design text below:
 
@@ -264,7 +265,7 @@ flowchart LR
     subgraph DB["aDBA database (least privilege)"]
         SVC[adba_service role\ndetection jobs: read + run procs]
         SND[adba_sender role\noutbound messages only]
-        APR[adba_approver role\nusp_approval_decide only]
+        APR[adba_approver and adba_operator roles\ndecide, request, change settings]
         RO[adba_reader role\nread-only]
         REM[Remediation worker\nadministrator-owned job, catalog actions only]
     end
@@ -278,7 +279,7 @@ flowchart LR
     SENDER -->|HTTPS + HMAC| CHANNELS{{Channels / Central}}
 ```
 
-- **Least privilege login matrix:** with `-LeastPrivilege`, collectors and checks run as a disabled login that can read and record but not change the server. The sender, the approvals page and report readers each have their own role. The worker runs only catalogue actions, as an administrator.
+- **Least privilege login matrix:** with `-LeastPrivilege`, collectors and checks run as a disabled login that can read and record but not change the server. The sender, the app and report readers each have their own role; changing settings in the app is a role of its own. The worker runs only catalogue actions, as an administrator.
 - **Secrets NEVER in the DB:** webhook URLs (bearer-grade), SMTP creds, HMAC keys, GitHub token — all in the **sender's OS credential store / DPAPI / Agent proxy credential**, injected at deploy, never committed, never in `adba.config`. This is why the central-repo's `sql_secret` column is dropped (ADR-002/003).
 - **Outbound-only transport** keeps SQL's attack surface small (no inbound HTTP on the engine; the approval endpoint is a separate tiny service).
 - **Multi-instance trust boundary:** HMAC-signed pushes + explicit approval-gated registration; no linked servers; central can't be spoofed by an unregistered instance; an agent never trusts another agent.
