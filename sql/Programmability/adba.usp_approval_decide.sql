@@ -14,6 +14,9 @@
 --   * on ACK (decision='ack'), records the ack against the incident's outbound rows + the
 --     approval row WITHOUT consuming it (ack != decision) so the SLA timer stops paging.
 --
+-- The matching adba.change_request row moves with the decision: scheduled, rejected or, when the
+-- request had expired, cancelled.
+--
 -- It does NOTHING ELSE: no token minting, no posting, no secret handling. The endpoint owns
 -- HMAC verify + constant-time compare + single-use rejection BEFORE calling; this proc is
 -- the durable, transactional flip and is itself idempotent on re-call (already-decided -> no-op
@@ -22,6 +25,7 @@
 -- INPUTS:
 --   @token_hash  VARBINARY(32) — SHA2_256(token || server-salt/HMAC), computed by the endpoint.
 --   @decision    'approve' | 'deny' | 'ack'.
+--   @note        why it was denied, kept on the change record.
 --   @approver    the decider identity the endpoint captured (login/email/'anonymous-link').
 -- OUTPUTS:
 --   @result      'approved' | 'rejected' | 'acknowledged' | 'expired' | 'not_found' | 'already_decided'.
@@ -40,7 +44,8 @@ CREATE PROCEDURE [adba].[usp_approval_decide]
     @result      NVARCHAR (24)  OUTPUT,
     @approval_id BIGINT         OUTPUT,
     @waits_for_window BIT       = NULL OUTPUT,
-    @next_window_utc DATETIME2 (3) = NULL OUTPUT
+    @next_window_utc DATETIME2 (3) = NULL OUTPUT,
+    @note        NVARCHAR (1000) = NULL
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -83,6 +88,10 @@ BEGIN
     BEGIN
         UPDATE adba.approval SET status = N'expired', decided_utc = SYSUTCDATETIME()
         WHERE approval_id = @aid;
+        UPDATE adba.change_request
+        SET state = N'cancelled', closed_outcome = N'cancelled', closed_by = N'system', closed_utc = SYSUTCDATETIME(),
+            closed_note = N'The request expired before anyone decided.', modified_utc = SYSUTCDATETIME()
+        WHERE approval_id = @aid AND state = N'awaiting_approval';
         COMMIT TRANSACTION;
         SET @result = N'expired';
         RETURN;
@@ -118,6 +127,11 @@ BEGIN
         UPDATE adba.incident SET status = N'closed', closed_utc = SYSUTCDATETIME()
         WHERE incident_id = @incident_id AND status = N'open';
 
+        UPDATE adba.change_request
+        SET state = N'rejected', closed_outcome = N'rejected', closed_by = @approver, closed_note = LEFT(@note, 1000),
+            closed_utc = SYSUTCDATETIME(), modified_utc = SYSUTCDATETIME()
+        WHERE approval_id = @aid AND state = N'awaiting_approval';
+
         COMMIT TRANSACTION;
         SET @result = N'rejected';
         RETURN;
@@ -150,12 +164,15 @@ BEGIN
     DECLARE @trigger_ref NVARCHAR (256) = JSON_VALUE(@notify_exec, N'$.trigger_ref');
     DECLARE @params_json NVARCHAR (MAX) = JSON_QUERY(@notify_exec, N'$.params');
 
+    -- Requests raised before change records existed have none.
+    DECLARE @change_id BIGINT = (SELECT MAX(change_id) FROM adba.change_request WHERE approval_id = @aid);
+
     -- Audit the approval (actor = approver) before the worker runs.
     INSERT INTO adba.remediation_audit
-        (sql_instance, action_code, tier, trigger_ref, approval_id, outcome, error_text, actor)
+        (sql_instance, action_code, tier, trigger_ref, approval_id, outcome, error_text, actor, change_id)
     VALUES
         (@sql_instance, @action_code, N'APPROVAL', @trigger_ref, @aid, N'success',
-         N'approved; re-enqueued for execution', @approver);
+         N'approved; re-enqueued for execution', @approver, @change_id);
 
     DECLARE @exec_approved NVARCHAR (MAX) =
     (
@@ -163,6 +180,7 @@ BEGIN
                audit_id    = SCOPE_IDENTITY(),
                trigger_ref = @trigger_ref,
                approval_id = @aid,
+               change_id   = @change_id,
                params      = JSON_QUERY(ISNULL(@params_json, N'{}'))
         FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
     );
@@ -176,11 +194,17 @@ BEGIN
     UPDATE adba.incident SET status = N'closed', closed_utc = SYSUTCDATETIME()
     WHERE incident_id = @incident_id AND status = N'open';
 
-    COMMIT TRANSACTION;
-
     SELECT @waits_for_window = w.must_wait, @next_window_utc = w.next_open_utc
     FROM adba.ufn_approved_action_wait(@exec_approved, ISNULL(@sql_instance, @@SERVERNAME),
                                        CONVERT(DATETIME2(0), SYSDATETIME())) w;
+
+    UPDATE adba.change_request
+    SET state = N'scheduled', scheduled_for_utc = CASE WHEN @waits_for_window = 1 THEN @next_window_utc ELSE SYSUTCDATETIME() END,
+        unschedulable = CASE WHEN @waits_for_window = 1 AND @next_window_utc IS NULL THEN 1 ELSE 0 END,
+        modified_utc = SYSUTCDATETIME()
+    WHERE change_id = @change_id AND state = N'awaiting_approval';
+
+    COMMIT TRANSACTION;
     SET @result = N'approved';
 END;
 GO

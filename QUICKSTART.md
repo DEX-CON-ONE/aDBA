@@ -111,7 +111,7 @@ EXEC msdb.dbo.sp_start_job @job_name = N'aDBA - ProcessChecks';
 See findings and the remediation audit trail:
 
 ```sql
-SELECT * FROM aDBA.dbo.sqlwatch_meta_check ORDER BY last_check_status_change_date DESC;
+SELECT * FROM aDBA.dbo.sqlwatch_meta_check ORDER BY last_status_change_date DESC;
 SELECT TOP 50 * FROM aDBA.adba.remediation_audit ORDER BY audit_id DESC;
 ```
 

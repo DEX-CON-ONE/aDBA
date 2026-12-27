@@ -23,14 +23,13 @@
 --        b. Evaluate guard_set (adba.usp_guard_evaluate). If ANY guard fails =>
 --           DOWNGRADE to APPROVAL (fall through to the APPROVAL branch), recording
 --           the guard_results.
---        c. All guards pass => capture rollback note, ENQUEUE on
---           dbo.sqlwatch_meta_action_queue with action_exec_type='ADBA_REMEDIATE',
+--        c. All guards pass => adba.usp_change_open queues an ADBA_REMEDIATE item for the worker,
 --           audit outcome 'success' (dispatch succeeded; execution + its own audit row
 --           is the worker's job). actor='system'.
---   4. APPROVAL (native OR downgraded): open an adba.incident + adba.approval (token
---      hash reference only — NO secret), enqueue an actionable notification request on
---      the queue (action_exec_type='ADBA_NOTIFY'), audit outcome 'blocked' (awaiting
---      human). NEVER executes.
+--   4. APPROVAL (native OR downgraded): adba.usp_change_open opens an incident and an approval
+--      (token hash reference only — NO secret) and queues a notification; audit outcome
+--      'blocked' (awaiting human). NEVER executes.
+--   Both 3c and 4 open one adba.change_request row, linked from the audit row and the queue item.
 --
 -- OUTPUTS:
 --   @outcome      success | deferred | blocked  (mirrors the audit outcome).
@@ -61,11 +60,11 @@ BEGIN
 
     -- 1. Resolve the catalog row.
     DECLARE @tier NVARCHAR (16), @requires_window BIT, @guard_set NVARCHAR (400),
-            @is_reversible BIT, @rollback_capture NVARCHAR (1000), @enabled BIT,
+            @enabled BIT,
             @catalog_service_impact NVARCHAR (24), @catalog_change_class NVARCHAR (16);
 
     SELECT @tier = tier, @requires_window = requires_window, @guard_set = guard_set,
-           @is_reversible = is_reversible, @rollback_capture = rollback_capture, @enabled = enabled,
+           @enabled = enabled,
            @catalog_service_impact = service_impact, @catalog_change_class = change_class
     FROM adba.action_catalog
     WHERE action_code = @action_code;
@@ -218,102 +217,32 @@ BEGIN
         END
         ELSE
         BEGIN
-            -- 3c. All gates cleared: enqueue the worker. Execution is the worker's job.
-            DECLARE @rollback_note NVARCHAR (1000) =
-                CASE WHEN @is_reversible = 1 THEN @rollback_capture
-                     ELSE N'non-reversible action — no undo captured' END;
-
-            -- audit row FIRST so we have an id to thread into the queue payload.
-            INSERT INTO adba.remediation_audit
-                (sql_instance, action_code, tier, trigger_ref, before_snapshot, window_id,
-                 guard_results, outcome, actor, resolved_impact, resolved_change_class)
-            VALUES
-                (@sql_instance, @action_code, @tier, @trigger_ref, @rollback_note, @window_id,
-                 @guard_results, N'success', N'system', @resolved_impact, @resolved_change_class);
-            SET @audit_id = SCOPE_IDENTITY();
-
-            -- Enqueue a small JSON descriptor (NOT free SQL). Worker resolves the template.
-            -- $.params is nested via JSON_QUERY so the typed object built above is embedded as a
-            -- JSON OBJECT (not an escaped string) — the worker reads $.params.* directly. Every
-            -- value in it is data the worker binds via sp_executesql; nothing is concatenated.
-            DECLARE @exec_safe NVARCHAR (MAX) =
-            (
-                SELECT action_code = @action_code,
-                       audit_id    = @audit_id,
-                       trigger_ref = @trigger_ref,
-                       window_id   = @window_id,
-                       params      = JSON_QUERY(@params_json)
-                FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
-            );
-
-            INSERT INTO dbo.sqlwatch_meta_action_queue
-                (sql_instance, action_exec_type, action_exec, exec_status)
-            VALUES
-                (@sql_instance, N'ADBA_REMEDIATE', @exec_safe, NULL);
+            -- 3c. All gates cleared: open the change and queue it. Execution is the worker's job.
+            EXEC adba.usp_change_open
+                @action_code = @action_code, @sql_instance = @sql_instance, @tier = @tier, @needs_approval = 0,
+                @trigger_ref = @trigger_ref, @params_json = @params_json, @application_id = @application_id,
+                @window_id = @window_id, @guard_results = @guard_results, @context = @context, @audit_id = @audit_id OUTPUT;
 
             SET @outcome = N'success';
             RETURN;
         END;
     END;
 
-    -- 4. APPROVAL branch (native APPROVAL, or downgraded from a guard fail).
-    --    Open incident + approval (token hash reference only) + enqueue a notify request.
-    DECLARE @display NVARCHAR (200) =
-        (SELECT display_name FROM adba.action_catalog WHERE action_code = @action_code);
-
-    DECLARE @severity NVARCHAR (16) =
-        CASE WHEN @effective_tier = N'APPROVAL' AND @tier = N'SAFE_AUTO'
-             THEN N'Warning'   -- a downgraded auto action: a guard tripped, FYI human
-             ELSE N'Warning' END;
-
-    INSERT INTO adba.incident (sql_instance, severity, summary, status)
-    VALUES
-        (@sql_instance, @severity,
-         CONCAT(N'Approval required: ', @display, N' on ', @sql_instance,
-                CASE WHEN @all_passed = 0 THEN N' (guard failed — downgraded from SAFE_AUTO)' ELSE N'' END),
-         N'open');
-    DECLARE @incident_id BIGINT = SCOPE_IDENTITY();
-
-    INSERT INTO adba.approval (incident_id, action_code, token_hash, single_use, expires_utc, status)
-    VALUES
-        (@incident_id, @action_code,
-         NULL,            -- token NOT minted here; the sender mints + HMAC-signs and writes token_hash
-         1,
-         DATEADD(HOUR, 24, SYSUTCDATETIME()),
-         N'pending');
-    SET @approval_id = SCOPE_IDENTITY();
-
-    -- Audit the blocked (awaiting-human) attempt, threading incident/approval/guards.
-    INSERT INTO adba.remediation_audit
-        (sql_instance, action_code, tier, trigger_ref, window_id, guard_results,
-         approval_id, outcome, error_text, actor, resolved_impact, resolved_change_class)
-    VALUES
-        (@sql_instance, @action_code, @effective_tier, @trigger_ref, @window_id, @guard_results,
-         @approval_id, N'blocked',
-         CASE WHEN @all_passed = 0 THEN N'guard failed — downgraded to APPROVAL; awaiting human'
-              ELSE N'APPROVAL-tier action; awaiting human decision' END,
-         N'system', @resolved_impact, @resolved_change_class);
-    SET @audit_id = SCOPE_IDENTITY();
-
-    -- Enqueue an actionable notification request (magic-link minted by the sender).
-    -- Carry $.params on the NOTIFY descriptor too: when a human approves, the approved-
-    -- execution path re-enqueues an ADBA_REMEDIATE using these same bound params, so the
-    -- action targets exactly what was detected (no re-derivation, no concatenation).
-    DECLARE @exec_notify NVARCHAR (MAX) =
-    (
-        SELECT kind        = N'approval_request',
-               action_code = @action_code,
-               incident_id = @incident_id,
-               approval_id = @approval_id,
-               trigger_ref = @trigger_ref,
-               params      = JSON_QUERY(@params_json)
-        FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
-    );
-
-    INSERT INTO dbo.sqlwatch_meta_action_queue
-        (sql_instance, action_exec_type, action_exec, exec_status)
-    VALUES
-        (@sql_instance, N'ADBA_NOTIFY', @exec_notify, NULL);
+    -- 4. APPROVAL branch (native APPROVAL, or downgraded from a guard fail): open the change and
+    --    ask a person. Nothing is queued to run until someone approves it.
+    --    The request is as urgent as the check behind it ('chk:<check>:<target>').
+    DECLARE @severity NVARCHAR (16) = (SELECT severity FROM adba.check_meta
+        WHERE @trigger_ref = CONCAT(N'chk:', canon_ref) OR @trigger_ref LIKE CONCAT(N'chk:', canon_ref, N':%'));
+    DECLARE @summary NVARCHAR (1000) = CONCAT(N'Approval required: ',
+            (SELECT display_name FROM adba.action_catalog WHERE action_code = @action_code), N' on ', @sql_instance,
+            CASE WHEN @all_passed = 0 THEN N' (guard failed — downgraded from SAFE_AUTO)' ELSE N'' END),
+        @note NVARCHAR (200) = CASE WHEN @all_passed = 0 THEN N'guard failed — downgraded to APPROVAL; awaiting human'
+                                    ELSE N'APPROVAL-tier action; awaiting human decision' END;
+    EXEC adba.usp_change_open
+        @action_code = @action_code, @sql_instance = @sql_instance, @tier = @effective_tier, @needs_approval = 1,
+        @trigger_ref = @trigger_ref, @params_json = @params_json, @application_id = @application_id,
+        @window_id = @window_id, @guard_results = @guard_results, @context = @context, @summary = @summary, @audit_note = @note, @severity = @severity,
+        @audit_id = @audit_id OUTPUT, @approval_id = @approval_id OUTPUT;
 
     SET @outcome = N'blocked';
 END;

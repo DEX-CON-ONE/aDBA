@@ -1093,7 +1093,7 @@ function Write-aDBAWhatNow {
     Write-Host @"
 ================================ WHAT NOW =====================================
 $firstTick
-   - See findings:      SELECT * FROM [$Database].dbo.sqlwatch_meta_check ORDER BY last_check_status_change_date DESC;
+   - See findings:      SELECT * FROM [$Database].dbo.sqlwatch_meta_check ORDER BY last_status_change_date DESC;
    - See remediations:  SELECT TOP 50 * FROM [$Database].adba.remediation_audit ORDER BY audit_id DESC;
    - Adaptive checks (PLE, waits, regression...) mature over ~14 days of baselines;
      the static checks (backups, corruption, config drift...) report immediately.

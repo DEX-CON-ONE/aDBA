@@ -62,7 +62,7 @@ BEGIN
         sql_instance VARCHAR (32), canon_ref VARCHAR (8), check_name NVARCHAR (256), domain CHAR (1),
         severity NVARCHAR (12), escalation_tier NVARCHAR (12), check_status VARCHAR (15),
         check_value REAL, baseline_threshold REAL, detects NVARCHAR (512),
-        last_evaluated_utc DATETIME2 (0), severity_rank INT
+        last_evaluated_utc DATETIME2 (0), severity_rank INT, check_id BIGINT
     );
     INSERT INTO #adba_digest_findings
     EXEC adba.usp_health_report @ResultSetFilter = 2;

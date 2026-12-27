@@ -30,7 +30,7 @@ Import-Module (Join-Path $scripts 'aDBAServiceLogin.psm1') -Force
 
 $admin = [pscredential]::new('sa', [System.Net.NetworkCredential]::new('', $SaPassword).SecurePassword)
 $jobLogin = 'aDBA_jobs_test'
-$roleLogins = @{ adba_reader = 'aDBA_test_reader'; adba_sender = 'aDBA_test_sender'; adba_approver = 'aDBA_test_approver' }
+$roleLogins = @{ adba_reader = 'aDBA_test_reader'; adba_sender = 'aDBA_test_sender'; adba_approver = 'aDBA_test_approver'; adba_operator = 'aDBA_test_operator' }
 $secret = 'aA1!' + [guid]::NewGuid().ToString('N')
 $failures = 0
 
@@ -121,7 +121,8 @@ try {
     foreach ($attempt in @(
             "UPDATE adba.action_catalog SET enabled = enabled", "UPDATE adba.config SET config_value = config_value",
             "INSERT INTO dbo.sqlwatch_meta_action_queue (sql_instance, action_exec_type, action_exec) VALUES (@@SERVERNAME, 'ADBA_REMEDIATE', '{}')",
-            "UPDATE adba.approval SET status = N'approved'", "EXEC adba.usp_remediation_worker", "EXEC adba.usp_housekeeping", "EXEC adba.usp_test_restore", "EXEC adba.usp_quiet_start")) {
+            "UPDATE adba.approval SET status = N'approved'", "EXEC adba.usp_remediation_worker", "EXEC adba.usp_housekeeping", "EXEC adba.usp_test_restore",
+            "EXEC adba.usp_change_open N'run_backup', @@SERVERNAME, N'SAFE_AUTO', 0", "DELETE FROM adba.catalog_audit", "UPDATE adba.change_request SET state = N'closed'")) {
         $denied = $false
         $quoted = $attempt.Replace("'", "''")
         try { Invoke-As -Query "SET NOCOUNT ON; BEGIN TRANSACTION; EXEC (N'$quoted') AS LOGIN = N'$jobLogin'; ROLLBACK;" | Out-Null }
@@ -135,6 +136,13 @@ try {
     Assert-Permission -Role 'adba_approver' -Allowed $true -Query $decide
     Assert-Permission -Role 'adba_reader' -Allowed $false -Query $decide
     Assert-Permission -Role 'adba_sender' -Allowed $false -Query $decide
+    Assert-Permission -Role 'adba_operator' -Allowed $false -Query $decide
+    # What the Settings page does belongs to one role only; raising and cancelling to another.
+    foreach ($setting in "EXEC adba.usp_set_config N'backup_retention_days', N'8'", "EXEC adba.usp_set_remediation_mode N'approval'", "EXEC adba.usp_quiet_start") {
+        foreach ($role in $roleLogins.Keys) { Assert-Permission -Role $role -Allowed ($role -eq 'adba_operator') -Query $setting }
+    }
+    $cancel = "EXEC adba.usp_change_cancel @change_id = -1"
+    foreach ($role in $roleLogins.Keys) { Assert-Permission -Role $role -Allowed ($role -eq 'adba_approver') -Query $cancel }
     $storeHash = "UPDATE adba.approval SET token_hash = 0x00, expires_utc = SYSUTCDATETIME() WHERE approval_id = -1 AND status = N'pending'"
     Assert-Permission -Role 'adba_approver' -Allowed $true -Query $storeHash
     Assert-Permission -Role 'adba_sender' -Allowed $true -Query $storeHash

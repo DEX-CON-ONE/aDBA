@@ -25,6 +25,7 @@ USING (VALUES
         -- Remediation engine cadence (breach -> dispatch bridge + worker drain). Operator-tunable.
         (N'remediation_reopen_after_minutes',N'60',           N'int',    N'How long a SAFE_AUTO dispatch counts as still-open for idempotency (adba.usp_process_remediations).', 0),
         (N'approved_action_max_wait_days',   N'8',            N'int',    N'Days an approved fix may wait for its maintenance window before it is closed unrun (adba.usp_remediation_worker).', 0),
+        (N'refused_change_pause_days',       N'7',            N'int',    N'Days before a change that a person denied or cancelled may be proposed again (adba.usp_process_remediations).', 0),
         -- Detect->notify alert bridge (canon §3). Window in which a same-cycle remediation_audit
         -- outcome modulates the alert tier, and the window an unchanged alert self-suppresses.
         (N'alert_modulation_window_minutes', N'15',           N'int',    N'How recent a remediation_audit outcome counts as "this cycle" for canon §3 alert modulation (adba.usp_process_alerts).', 0),

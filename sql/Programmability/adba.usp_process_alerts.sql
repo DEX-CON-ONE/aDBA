@@ -153,7 +153,8 @@ BEGIN
         ORDER BY CASE WHEN m.check_id = r.check_id THEN 0 ELSE 1 END
     ) AS m
     WHERE r.rn = 1
-      AND cfg.check_enabled = 1;   -- disabled checks never alert / never "recover"
+      AND cfg.check_enabled = 1    -- disabled checks never alert / never "recover"
+      AND NOT EXISTS (SELECT 1 FROM adba.vw_accepted_risk ar WHERE ar.check_id = r.check_id);
 
     DECLARE @check_id BIGINT, @canon_ref VARCHAR (8), @severity NVARCHAR (12),
             @tier NVARCHAR (12), @action_code NVARCHAR (64), @detects NVARCHAR (512),

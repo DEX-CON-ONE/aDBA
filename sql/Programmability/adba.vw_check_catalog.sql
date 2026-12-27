@@ -34,7 +34,7 @@ AS
         COALESCE(cc.check_threshold_warning,  ct.check_threshold_warning)  AS static_threshold_warning,
         COALESCE(cc.check_threshold_critical, ct.check_threshold_critical) AS static_threshold_critical,
         COALESCE(cc.check_frequency_minutes,  ct.check_frequency_minutes)  AS check_frequency_minutes,
-        COALESCE(cc.check_enabled,            ct.template_enabled)         AS check_enabled,
+        COALESCE(cc.check_enabled,            ct.check_enabled)            AS check_enabled,
         -- current dynamic thresholds for adaptive checks on THIS instance (NULL for static
         -- checks or before a baseline exists -> the static guard governs).
         dyn.warn_threshold  AS dynamic_warn_threshold,

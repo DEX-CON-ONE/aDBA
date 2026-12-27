@@ -31,6 +31,8 @@
 --   Before dispatching we skip a check whose action already has an OPEN attempt for the SAME
 --   trigger_ref: a SAFE_AUTO item still on the queue (exec_status NULL/PROCESSING), OR a recent
 --   dispatch audit row (success/deferred within the look-back), OR an open APPROVAL incident.
+--   A change that a person denied or cancelled for the same trigger_ref is not proposed again for
+--   adba.config 'refused_change_pause_days' (default 7). The check keeps alerting meanwhile.
 --   So a blocker that stays blocked across consecutive 2-min ticks is dispatched ONCE, not every tick.
 --
 -- CONTEXT POPULATION (canon §2 — the facts each linked action needs):
@@ -66,6 +68,9 @@ BEGIN
     DECLARE @reopen_after_min INT =
         TRY_CONVERT(INT, (SELECT config_value FROM adba.config WHERE config_key = N'remediation_reopen_after_minutes'));
     SET @reopen_after_min = ISNULL(@reopen_after_min, 60);
+    -- How long a change that a person denied or cancelled is not proposed again.
+    DECLARE @refused_pause_days INT = ISNULL(TRY_CONVERT(INT,
+        (SELECT config_value FROM adba.config WHERE config_key = N'refused_change_pause_days')), 7);
 
     -- The breached, action-linked checks to consider this tick. We read the engine's
     -- per-check latest result (dbo.sqlwatch_meta_check) joined to the aDBA sidecar.
@@ -109,9 +114,12 @@ BEGIN
     WHERE mc.sql_instance = @sql_instance
       AND m.action_code IS NOT NULL
       AND mc.last_check_status IN ('WARNING', 'CRITICAL')
+      AND ISNULL(cfg.check_enabled, 1) = 1   -- a check switched off keeps its last result
       -- After a failover this server may hold a read-only copy of a database it reported on.
       AND NOT EXISTS (SELECT 1 FROM adba.vw_user_database u
-                      WHERE u.name = mc.base_object_name AND u.is_secondary = 1);
+                      WHERE u.name = mc.base_object_name AND u.is_secondary = 1)
+      -- Someone accepted this risk for now, so do not propose to fix it.
+      AND NOT EXISTS (SELECT 1 FROM adba.vw_accepted_risk ar WHERE ar.check_id = mc.check_id);
 
     DECLARE @check_id BIGINT, @canon_ref VARCHAR (8), @action_code NVARCHAR (64),
             @status VARCHAR (50), @check_value REAL, @base_object_name NVARCHAR (128);
@@ -159,7 +167,22 @@ BEGIN
                                   block_seconds    = CONVERT(INT, wt.wait_duration_ms / 1000),
                                   victim_count     = vc.victims,
                                   -- open-tran log footprint for the small_rollback guard (bytes).
-                                  log_bytes        = ISNULL(lu.log_bytes, 0)
+                                  log_bytes        = ISNULL(lu.log_bytes, 0),
+                                  -- For the person who decides when a guard says no.
+                                  blocker_host     = bs.host_name,
+                                  blocker_database = DB_NAME(bs.database_id),
+                                  blocker_status   = bs.status,
+                                  open_transactions = bs.open_transaction_count,
+                                  last_request     = CONVERT(VARCHAR(19), bs.last_request_start_time, 120),
+                                  last_query       = LEFT(sq.text, 1000),
+                                  blocked          = JSON_QUERY((
+                                      SELECT TOP (5) session_id = vs.session_id, login = vs.login_name, host = vs.host_name,
+                                             program = vs.program_name, seconds = CONVERT(INT, vw.wait_duration_ms / 1000)
+                                      FROM sys.dm_os_waiting_tasks vw
+                                      JOIN sys.dm_exec_sessions vs ON vs.session_id = vw.session_id
+                                      WHERE vw.blocking_session_id = wt.blocking_session_id
+                                      ORDER BY vw.wait_duration_ms DESC
+                                      FOR JSON PATH))
                            FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
                        )
                 FROM sys.dm_os_waiting_tasks wt
@@ -179,6 +202,13 @@ BEGIN
                         ON dt.transaction_id = st.transaction_id
                     WHERE st.session_id = wt.blocking_session_id
                 ) lu
+                OUTER APPLY
+                (
+                    SELECT TOP (1) t.text
+                    FROM sys.dm_exec_connections cn
+                    CROSS APPLY sys.dm_exec_sql_text(cn.most_recent_sql_handle) t
+                    WHERE cn.session_id = wt.blocking_session_id
+                ) sq
                 WHERE wt.blocking_session_id IS NOT NULL
                   AND wt.blocking_session_id <> 0
                 ORDER BY wt.wait_duration_ms DESC, wt.blocking_session_id ASC;
@@ -388,7 +418,8 @@ BEGIN
                     -- injection-safe) so FILEPROPERTY / sys.database_files resolve against @d1_db.
                     -- Anchor database_name on the target DB regardless; file/new_size stay NULL if
                     -- the DB is unreachable -> DB-only context, worker fail-safes.
-                    DECLARE @d1_file SYSNAME = NULL, @d1_new_mb INT = NULL;
+                    DECLARE @d1_file SYSNAME = NULL, @d1_new_mb INT = NULL,
+                            @d1_cur_mb INT = NULL, @d1_used_mb INT = NULL, @d1_free_mb BIGINT = NULL;
                     DECLARE @d1_db SYSNAME = @base_object_name;
                     -- Only probe if the target DB currently EXISTS and is ONLINE (see J1 note) — a
                     -- db-qualified sp_executesql against a missing/offline DB would raise.
@@ -397,22 +428,30 @@ BEGIN
                     BEGIN
                         DECLARE @d1_sql NVARCHAR (MAX) =
                             N'SELECT TOP (1) @fn = df.name,
-                                              @mb = CONVERT(INT, CEILING((df.size / 128.0) * 1.25))
+                                              @mb = CONVERT(INT, CEILING((df.size / 128.0) * 1.25)),
+                                              @cur = CONVERT(INT, df.size / 128),
+                                              @used = CONVERT(INT, FILEPROPERTY(df.name, ''SpaceUsed'') / 128),
+                                              @free = CONVERT(BIGINT, vs.available_bytes / 1048576)
                               FROM sys.database_files df
+                              OUTER APPLY sys.dm_os_volume_stats(DB_ID(), df.file_id) vs
                               WHERE df.type IN (0, 1)
                               ORDER BY (CONVERT(FLOAT, FILEPROPERTY(df.name, ''SpaceUsed''))
                                         / NULLIF(df.size, 0)) DESC, df.file_id ASC;';
                         DECLARE @d1_exec NVARCHAR (300) = QUOTENAME(@d1_db) + N'.sys.sp_executesql';
                         EXEC @d1_exec @d1_sql,
-                            N'@fn sysname OUTPUT, @mb int OUTPUT',
-                            @fn = @d1_file OUTPUT, @mb = @d1_new_mb OUTPUT;
+                            N'@fn sysname OUTPUT, @mb int OUTPUT, @cur int OUTPUT, @used int OUTPUT, @free bigint OUTPUT',
+                            @fn = @d1_file OUTPUT, @mb = @d1_new_mb OUTPUT, @cur = @d1_cur_mb OUTPUT,
+                            @used = @d1_used_mb OUTPUT, @free = @d1_free_mb OUTPUT;
                     END;
 
                     SELECT @context =
                        (
                            SELECT database_name = @d1_db,
                                   file_name     = @d1_file,
-                                  new_size_mb   = @d1_new_mb
+                                  new_size_mb   = @d1_new_mb,
+                                  current_size_mb = @d1_cur_mb,
+                                  used_mb       = @d1_used_mb,
+                                  disk_free_mb  = @d1_free_mb
                            FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
                        );
                 END
@@ -424,10 +463,14 @@ BEGIN
                                SELECT database_name = DB_NAME(),
                                       file_name     = df.name,
                                       -- grow by 25% (rounded up to whole MB), grow-only.
-                                      new_size_mb   = CONVERT(INT, CEILING((df.size / 128.0) * 1.25))
+                                      new_size_mb   = CONVERT(INT, CEILING((df.size / 128.0) * 1.25)),
+                                      current_size_mb = CONVERT(INT, df.size / 128),
+                                      used_mb       = CONVERT(INT, FILEPROPERTY(df.name, 'SpaceUsed') / 128),
+                                      disk_free_mb  = CONVERT(BIGINT, vs.available_bytes / 1048576)
                                FOR JSON PATH, WITHOUT_ARRAY_WRAPPER
                            )
                     FROM sys.database_files df
+                    OUTER APPLY sys.dm_os_volume_stats(DB_ID(), df.file_id) vs
                     WHERE df.type IN (0, 1)   -- ROWS / LOG
                     ORDER BY (CONVERT(FLOAT, FILEPROPERTY(df.name, 'SpaceUsed'))
                               / NULLIF(df.size, 0)) DESC, df.file_id ASC;
@@ -521,6 +564,19 @@ BEGIN
                   AND ra.trigger_ref = @trigger_ref
                   AND ra.approval_id IS NOT NULL
                   AND inc.status = N'open'
+            )
+                SET @skip = 1;
+            ELSE IF EXISTS
+            (
+                -- a person said no to this change; asking again every few minutes helps nobody
+                SELECT 1
+                FROM adba.change_request cr
+                WHERE cr.sql_instance = @sql_instance
+                  AND cr.action_code = @action_code
+                  AND cr.trigger_ref = @trigger_ref
+                  AND cr.closed_outcome IN (N'rejected', N'cancelled')
+                  AND cr.closed_by <> N'system'
+                  AND cr.closed_utc > DATEADD(DAY, -@refused_pause_days, SYSUTCDATETIME())
             )
                 SET @skip = 1;
 

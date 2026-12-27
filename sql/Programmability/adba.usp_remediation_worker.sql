@@ -68,13 +68,28 @@ BEGIN
       AND ISJSON(q.action_exec) = 1;
 
     INSERT INTO adba.remediation_audit
-        (sql_instance, action_code, tier, trigger_ref, approval_id, outcome, error_text, actor, completed_utc)
+        (sql_instance, action_code, tier, trigger_ref, approval_id, outcome, error_text, actor, completed_utc, change_id)
     SELECT l.sql_instance, JSON_VALUE(l.action_exec, N'$.action_code'),
            CASE WHEN JSON_VALUE(l.action_exec, N'$.approval_id') IS NULL THEN N'SAFE_AUTO' ELSE N'APPROVAL' END,
            JSON_VALUE(l.action_exec, N'$.trigger_ref'), TRY_CONVERT(BIGINT, JSON_VALUE(l.action_exec, N'$.approval_id')),
            N'failed', CONCAT(N'queued, but not run within ', @max_wait_days, N' days; if it is still needed it will be raised again'),
-           N'system', SYSUTCDATETIME()
+           N'system', SYSUTCDATETIME(), TRY_CONVERT(BIGINT, JSON_VALUE(l.action_exec, N'$.change_id'))
     FROM @lapsed l;
+
+    UPDATE cr
+    SET state = N'cancelled', closed_outcome = N'cancelled', closed_by = N'system', closed_utc = SYSUTCDATETIME(),
+        closed_note = CONCAT(N'Not run within ', @max_wait_days, N' days, so it was dropped.'), modified_utc = SYSUTCDATETIME()
+    FROM adba.change_request cr
+    JOIN @lapsed l ON TRY_CONVERT(BIGINT, JSON_VALUE(l.action_exec, N'$.change_id')) = cr.change_id
+    WHERE cr.state = N'scheduled';
+
+    -- Whatever expired the approval, its change ends here.
+    UPDATE cr
+    SET state = N'cancelled', closed_outcome = N'cancelled', closed_by = N'system', closed_utc = SYSUTCDATETIME(),
+        closed_note = N'The request expired before anyone decided.', modified_utc = SYSUTCDATETIME()
+    FROM adba.change_request cr
+    JOIN adba.approval ap ON ap.approval_id = cr.approval_id AND ap.status = N'expired'
+    WHERE cr.state = N'awaiting_approval';
 
     WHILE @processed < @max_items
     BEGIN
@@ -126,6 +141,11 @@ BEGIN
         DECLARE @dispatch_audit_id BIGINT = TRY_CONVERT(BIGINT, JSON_VALUE(@exec, N'$.audit_id'));
         DECLARE @trigger_ref NVARCHAR (256) = JSON_VALUE(@exec, N'$.trigger_ref');
         DECLARE @window_id INT = TRY_CONVERT(INT, JSON_VALUE(@exec, N'$.window_id'));
+        DECLARE @approval_id BIGINT = TRY_CONVERT(BIGINT, JSON_VALUE(@exec, N'$.approval_id'));
+        DECLARE @change_id BIGINT = TRY_CONVERT(BIGINT, JSON_VALUE(@exec, N'$.change_id'));
+        DECLARE @started_utc DATETIME2 (3) = SYSUTCDATETIME();
+        UPDATE adba.change_request SET state = N'implementing', modified_utc = @started_utc
+        WHERE change_id = @change_id AND state = N'scheduled';
 
         -- Per-action targets. The dispatcher places these in the descriptor's $.params
         -- object (sourced from the trigger context). They are read here as TYPED values and
@@ -233,10 +253,17 @@ BEGIN
         -- Write the EXECUTION audit row (second row; dispatcher wrote the dispatch row).
         INSERT INTO adba.remediation_audit
             (sql_instance, action_code, tier, trigger_ref, before_snapshot, after_snapshot,
-             window_id, outcome, error_text, actor, completed_utc)
+             window_id, approval_id, outcome, error_text, actor, started_utc, completed_utc, change_id)
         VALUES
             (@q_instance, @action_code, ISNULL(@tier, N'SAFE_AUTO'), @trigger_ref, @before, @after,
-             @window_id, @exec_outcome, @err, N'system', SYSUTCDATETIME());
+             @window_id, @approval_id, @exec_outcome, @err, N'system', @started_utc, SYSUTCDATETIME(), @change_id);
+
+        UPDATE adba.change_request
+        SET state = CASE WHEN @exec_outcome = N'success' THEN N'implemented' ELSE N'failed' END,
+            closed_outcome = CASE WHEN @exec_outcome = N'success' THEN N'implemented' ELSE N'failed' END,
+            implementation_audit_id = SCOPE_IDENTITY(), closed_by = N'system', closed_note = LEFT(@err, 1000),
+            closed_utc = SYSUTCDATETIME(), modified_utc = SYSUTCDATETIME()
+        WHERE change_id = @change_id AND state = N'implementing';
 
         -- Close out the queue item.
         UPDATE dbo.sqlwatch_meta_action_queue
