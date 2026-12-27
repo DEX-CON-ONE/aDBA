@@ -52,7 +52,8 @@
 --   once a check has already failed made each nightly backup later than the last, until one fell
 --   due after the window closed and that night was missed. So while a window is open, a database
 --   that would pass the check's warning age before the NEXT window opens is dealt with now. It
---   must already be past half that age, so an ordinary nightly window never does it twice.
+--   must already be past half that age, or have been done outside a window (by hand, say), so an
+--   ordinary nightly window never does it twice and an evening backup does not leave a gap.
 --   Only where aDBA did the last one: a server with its own backup or CHECKDB job is left to it
 --   until the check fails. Only while the action is SAFE_AUTO: nobody is asked to approve work
 --   on a healthy database.
@@ -413,7 +414,9 @@ BEGIN
                         OR DATEDIFF(HOUR, bk.last_backup, GETDATE()) > @max_age_h
                         OR ( @backup_type = N'FULL' AND @window_open = 1 AND @run_ahead = 1
                              AND bk.last_own = bk.last_backup
-                             AND DATEDIFF(HOUR, bk.last_backup, GETDATE()) * 2 > @max_age_h
+                             AND ( DATEDIFF(HOUR, bk.last_backup, GETDATE()) * 2 > @max_age_h
+                                   OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(bk.last_backup, NULL, N'instance') w
+                                              WHERE w.is_open = 0) )
                              AND DATEDIFF(HOUR, bk.last_backup, GETDATE()) + @next_window_h > @max_age_h ) )
                   AND ( @backup_type = N'FULL'
                         OR ( d.recovery_model_desc = N'FULL'
@@ -469,7 +472,9 @@ BEGIN
                         OR ( @window_open = 1 AND @run_ahead = 1
                              -- aDBA did the last one: SQL Server records its start, the audit its end
                              AND (p.recorded IS NULL OR p.recorded <= o.own)
-                             AND a.age_h * 2 > @max_age_d * 24
+                             AND ( a.age_h * 2 > @max_age_d * 24
+                                   OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(g.last_good, NULL, N'instance') w
+                                              WHERE w.is_open = 0) )
                              AND a.age_h + @next_window_h > @max_age_d * 24 ) )
                   AND NOT EXISTS
                   (

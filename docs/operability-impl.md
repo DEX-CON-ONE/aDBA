@@ -99,7 +99,8 @@ It:
 **Run ahead of the deadline (B1 and C1).** Both wait for a maintenance window. Acting only once the
 limit had passed would make each nightly backup later than the last, until one fell due after the
 window closed and a night was missed. So while a window is open, a database that would pass the
-limit before the *next* window opens is dealt with now, if it is already past half the limit. This
+limit before the *next* window opens is dealt with now, if it is already past half the limit or was
+last done outside a window. This
 applies only where aDBA took the last one: a server with its own backup or CHECKDB job is left to it
 until the check fails. It also needs the action to be SAFE_AUTO. A
 deferral recorded while no window was open stops holding a fix back once a window opens.
