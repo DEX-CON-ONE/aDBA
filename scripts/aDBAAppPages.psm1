@@ -434,7 +434,7 @@ function ConvertTo-aDBAAppActivityPage {
                 $result = $code; if ($script:Results.ContainsKey($code)) { $result = $script:Results[$code] }
                 $result = '<b>' + (ConvertTo-Text $result) + '</b>' + $(if ($detail) { '<br><span class="muted">' + (ConvertTo-Text $detail) + '</span>' })
             }
-            & $add ('<tr><td class="nw">' + (Format-ReportTime -Value $r['at_utc']) + '</td><td>' + $what + '</td><td>' + $result + '</td><td>' + (Get-PersonText $r['actor']) + '</td></tr>')
+            & $add ('<tr><td class="nw">' + (Format-ReportTime -Value $r['at_utc']) + '</td><td>' + $what + '</td><td>' + $result + '</td><td class="nw">' + (Get-PersonText $r['actor']) + '</td></tr>')
         }
         & $add '</tbody></table>'
         if ($Activity.Rows.Count -ge 500) { & $add '<p class="muted">The latest 500. Choose a shorter time to see fewer.</p>' }
