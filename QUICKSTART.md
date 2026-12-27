@@ -93,7 +93,8 @@ Useful:
   each upgrade. Jobs that run fixes, clean up or test restores still need an administrator
   ([what it can do](docs/adr/ADR-010-security-model.md#least-privilege-login-matrix)).
 - `-WhatIf` — full dry run; prints intended actions, changes nothing.
-- Re-running is safe; the installer is idempotent.
+- Re-running is safe; the installer is idempotent, and running a newer one is how you upgrade. An
+  upgrade keeps the options you have set on the aDBA database, such as its recovery model.
 - Scriptable exit codes: `0` success, `2` prerequisite missing, `3` cannot
   connect/auth, `4` publish failed, `5` post-publish config failed, `6` job creation
   failed.

@@ -123,7 +123,8 @@ supports both publish back-ends.
 
 ### Flow
 1. **Publish the DACPAC** — `sqlpackage.exe` by default (no module needed), or dbatools
-   `Publish-DbaDacPackage` with `-UseDbatools`. Schema-compare upgrade, not drop/create.
+   `Publish-DbaDacPackage` with `-UseDbatools`. Schema-compare upgrade, not drop/create. The
+   database options in the project are set by a first install only; an upgrade leaves the DBA's own.
 2. **Auto-config probe** — reads `SERVERPROPERTY('EngineEdition')` to classify the platform
    (`box` / `ec2` / `mi`; MI = EngineEdition 8, EC2 inferred from `sys.dm_server_registry`),
    detects SQL Agent presence (`sys.dm_server_services`, Express ⇒ none), Database Mail

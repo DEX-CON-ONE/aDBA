@@ -447,8 +447,18 @@ function Invoke-aDBAPreflight {
 # -----------------------------------------------------------------------------
 # 2. Publish the DACPAC (sqlpackage or dbatools).
 # -----------------------------------------------------------------------------
+# A first install sets the options aDBA wants on its database (recovery model, snapshot
+# isolation, Service Broker). An upgrade leaves them alone: a publish would otherwise undo what
+# the DBA has set since, such as FULL recovery, Query Store or accelerated database recovery.
+function Test-aDBAAlreadyInstalled {
+    $found = Invoke-aDBAQuery -TargetDb 'master' -SqlParameters @{ name = "[$($Database.Replace(']', ']]'))].adba.config" } -Query 'SELECT installed = CASE WHEN OBJECT_ID(@name) IS NULL THEN 0 ELSE 1 END;'
+    return [int]@($found)[0].installed -eq 1
+}
+
 function Publish-aDBADacpac {
     param([string]$Dacpac)
+
+    $setOptions = -not (Test-aDBAAlreadyInstalled)
 
     if ($UseDbatools) {
         Write-Step "[2/7] Publishing DACPAC via dbatools (Publish-DbaDacPackage) -> $SqlInstance/$Database"
@@ -457,6 +467,8 @@ function Publish-aDBADacpac {
         $splat['Path'] = $Dacpac
         $splat['Database'] = $Database
         $splat['Confirm'] = $false
+        $splat['DacOption'] = New-DbaDacOption -Type Dacpac -Action Publish
+        $splat['DacOption'].DeployOptions.ScriptDatabaseOptions = $setOptions
         Publish-DbaDacPackage @splat | Out-Null
         return
     }
@@ -470,6 +482,7 @@ function Publish-aDBADacpac {
     $spArgs.Add("/SourceFile:$Dacpac")
     $spArgs.Add('/p:BlockOnPossibleDataLoss=true')
     $spArgs.Add('/p:CreateNewDatabase=false')
+    $spArgs.Add("/p:ScriptDatabaseOptions=$setOptions")
 
     if (-not $SqlCredential) {
         # Windows auth: plain target args, with the same certificate rule as every connection.

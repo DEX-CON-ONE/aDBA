@@ -79,9 +79,12 @@ try {
     & (Join-Path $PackageRoot 'tools/Verify-Install.ps1') -SqlInstance $SqlInstance
     Assert-That ($LASTEXITCODE -eq 0) 'Verify-Install passes'
 
+    Invoke-Db -Database 'master' -Query 'ALTER DATABASE aDBA SET RECOVERY FULL; ALTER DATABASE aDBA SET ACCELERATED_DATABASE_RECOVERY = ON;' | Out-Null
+
     # The guide says Windows PowerShell 5.1 works too. Running it again is also the upgrade path.
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -SqlInstance $SqlInstance -DacpacPath $common.DacpacPath -SenderScriptPath $common.SenderScriptPath -LeastPrivilege | Out-Host
     Assert-That ($LASTEXITCODE -eq 0) 'Windows PowerShell 5.1 can run the installer over an existing install'
+    Assert-That ((Invoke-Db -Database 'master' -Query "SELECT COUNT(*) FROM sys.databases WHERE name = N'aDBA' AND recovery_model = 1 AND is_accelerated_database_recovery_on = 1") -eq 1) 'and the database options the DBA set are kept'
     Assert-That ((Invoke-Db -Database 'msdb' -Query "SELECT COUNT(*) FROM dbo.sysjobs WHERE name LIKE N'aDBA%' AND SUSER_SNAME(owner_sid) = N'aDBA_jobs'") -eq 6) 'and -LeastPrivilege gives six jobs to the limited login'
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PackageRoot 'tools/Verify-Install.ps1') -SqlInstance $SqlInstance | Out-Host
     Assert-That ($LASTEXITCODE -eq 0) 'and the verification'
