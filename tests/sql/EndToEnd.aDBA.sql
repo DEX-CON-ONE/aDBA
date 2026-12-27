@@ -636,6 +636,21 @@ SET @ok = IIF(EXISTS (SELECT 1 FROM adba.outbound_message WHERE dedup_key LIKE N
 ROLLBACK TRANSACTION;
 EXEC #expect @ok, N'the morning report counts metrics without data, and names every failing channel';
 
+-- A name for the server changes the words only, never the keys.
+BEGIN TRANSACTION;
+DELETE FROM adba.outbound_message; DELETE FROM dbo.sqlwatch_meta_action_queue;
+UPDATE adba.config SET config_value = N'Sales & <HR>' WHERE config_key = N'server_label';
+EXEC adba.usp_build_digest;
+INSERT INTO dbo.sqlwatch_meta_action_queue (sql_instance, action_exec_type, action_exec)
+VALUES (@inst, 'ADBA_NOTIFY', '{"kind":"alert","canon_ref":"C2","trigger_ref":"chk:label","severity":"Critical","params":{"summary":"label"}}');
+EXEC adba.usp_process_notifications;
+SET @ok = IIF(EXISTS (SELECT 1 FROM adba.outbound_message WHERE dedup_key LIKE CONCAT(@inst, N'|DIGEST|%') AND subject LIKE N'Sales & <HR> morning report%'
+                      AND JSON_QUERY(rendered_payload) LIKE N'%Sales &amp; &lt;HR&gt;%' AND JSON_QUERY(rendered_payload) NOT LIKE N'%<HR>%</td>%')
+              AND EXISTS (SELECT 1 FROM adba.outbound_message WHERE channel = N'EMAIL' AND sql_instance = @inst AND dedup_key LIKE CONCAT(@inst, N'|C2|chk:label|%')
+                          AND subject LIKE N'%Sales & <HR>: label%'), 1, 0);
+ROLLBACK TRANSACTION;
+EXEC #expect @ok, N'messages use the name given to the server, and the keys do not';
+
 -- Reports: sent once, at the hour and on the day in the settings.
 DELETE FROM adba.outbound_message;
 DELETE FROM adba.change_request;

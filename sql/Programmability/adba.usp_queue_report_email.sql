@@ -31,7 +31,9 @@ BEGIN
     SET XACT_ABORT ON;
 
     DECLARE @inst VARCHAR (32) = CONVERT(VARCHAR (32), SERVERPROPERTY('ServerName')),
-            @text NVARCHAR (MAX), @rows NVARCHAR (MAX), @html NVARCHAR (MAX);
+            @label NVARCHAR (128), @text NVARCHAR (MAX), @rows NVARCHAR (MAX), @html NVARCHAR (MAX);
+
+    SELECT @label = label FROM adba.ufn_server_label(@inst);
 
     DECLARE @i TABLE (n INT PRIMARY KEY, section NVARCHAR (200) NOT NULL, tone NVARCHAR (16) NULL, title NVARCHAR (600) NOT NULL,
                       detail NVARCHAR (2000) NULL, link NVARCHAR (400) NULL, is_first BIT NOT NULL DEFAULT (0));
@@ -76,7 +78,7 @@ BEGIN
         N'<tr><td colspan="2" style="padding:22px 24px;font-size:13px;line-height:19px;color:#566474"><a href="{{APP_URL}}/" style="color:#0b7a38">Open aDBA</a>',
         CASE WHEN @footer IS NOT NULL THEN CONCAT(N'<br>', f.html) END,
         N'</td></tr></table></td></tr></table></body></html>')
-    FROM adba.ufn_html(@inst) si CROSS JOIN adba.ufn_html(@heading) h CROSS JOIN adba.ufn_html(@intro) n CROSS JOIN adba.ufn_html(@footer) f;
+    FROM adba.ufn_html(@label) si CROSS JOIN adba.ufn_html(@heading) h CROSS JOIN adba.ufn_html(@intro) n CROSS JOIN adba.ufn_html(@footer) f;
 
     INSERT INTO adba.outbound_message
         (sql_instance, channel, severity, escalation_tier, dedup_key, subject, body_md, rendered_payload, exec_status, created_utc)

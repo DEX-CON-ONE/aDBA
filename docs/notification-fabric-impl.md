@@ -192,6 +192,17 @@ Two operator-tunable knobs in `adba.config`: `alert_modulation_window_minutes` (
 recent a remediation outcome counts as "this cycle") and `alert_dedup_window_minutes` (default 60 —
 how long an unchanged alert self-suppresses).
 
+**The server's name in messages.** Messages show SQL Server's own name. In a container that is
+often an id, so give the server a name people know:
+
+```powershell
+./scripts/Set-aDBAConfig.ps1 -SqlInstance 'HOST\INSTANCE' -Key 'server_label' -Value 'Sales server'
+```
+
+Messages and the text of approval requests use it. Page headings and stored records keep the real
+name.
+A request that is already waiting keeps the name it was raised with.
+
 ### 3b. Quiet periods
 
 Before planned work, hold back the alerts:

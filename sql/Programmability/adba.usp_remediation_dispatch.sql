@@ -234,7 +234,7 @@ BEGIN
     DECLARE @severity NVARCHAR (16) = (SELECT severity FROM adba.check_meta
         WHERE @trigger_ref = CONCAT(N'chk:', canon_ref) OR @trigger_ref LIKE CONCAT(N'chk:', canon_ref, N':%'));
     DECLARE @summary NVARCHAR (1000) = CONCAT(N'Approval required: ',
-            (SELECT display_name FROM adba.action_catalog WHERE action_code = @action_code), N' on ', @sql_instance,
+            (SELECT display_name FROM adba.action_catalog WHERE action_code = @action_code), N' on ', (SELECT label FROM adba.ufn_server_label(@sql_instance)),
             CASE WHEN @all_passed = 0 THEN N' (guard failed — downgraded from SAFE_AUTO)' ELSE N'' END),
         @note NVARCHAR (200) = CASE WHEN @all_passed = 0 THEN N'guard failed — downgraded to APPROVAL; awaiting human'
                                     ELSE N'APPROVAL-tier action; awaiting human decision' END;

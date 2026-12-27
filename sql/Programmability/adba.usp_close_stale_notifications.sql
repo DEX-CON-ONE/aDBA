@@ -105,7 +105,7 @@ BEGIN
 
         SELECT @approvals = COUNT(*) FROM adba.approval WHERE status = N'pending' AND (expires_utc IS NULL OR expires_utc > @now);
 
-        SET @subject = CONCAT(N'[Warning] ', @q_inst, N': ', @n, N' older alert(s) were not delivered');
+        SET @subject = CONCAT(N'[Warning] ', (SELECT label FROM adba.ufn_server_label(@q_inst)), N': ', @n, N' older alert(s) were not delivered');
         SET @body = CONCAT(
             @n, N' alert(s) raised between ', CONVERT(NVARCHAR (16), @first, 120), N' and ', CONVERT(NVARCHAR (16), @last, 120),
             N' UTC could not be delivered in time. They are closed and will not be sent one by one.', NCHAR(10), NCHAR(10),

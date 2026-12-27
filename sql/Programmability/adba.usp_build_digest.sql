@@ -177,7 +177,7 @@ BEGIN
            @intro = CONCAT(N'Health score: ', health_score, N'/100 (', health_grade, N'). ', critical_count + emergency_count, N' critical, ', warning_count, N' warning. ',
                            checks_evaluated, N' checks looked at. Times are server time.')
     FROM #adba_digest_score;
-    SET @subject = CONCAT(@inst, N' morning report: ', @score, N', ' + CONVERT(NVARCHAR (10), NULLIF(@critical, 0)) + N' critical',
+    SET @subject = CONCAT((SELECT label FROM adba.ufn_server_label(@inst)), N' morning report: ', @score, N', ' + CONVERT(NVARCHAR (10), NULLIF(@critical, 0)) + N' critical',
                           N', ' + CONVERT(NVARCHAR (10), NULLIF(@waiting, 0)) + N' waiting for you');
     DECLARE @heading NVARCHAR (400) = CONCAT(N'Morning report, ', CONVERT(NVARCHAR (11), @batch_date, 106));
 

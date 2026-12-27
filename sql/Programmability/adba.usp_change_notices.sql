@@ -28,11 +28,12 @@ BEGIN
     FROM adba.change_request cr
     LEFT JOIN adba.approval a ON a.approval_id = cr.approval_id
     CROSS APPLY adba.ufn_action_title(cr.action_code) t
+    CROSS APPLY adba.ufn_server_label(cr.sql_instance) s
     CROSS APPLY (SELECT dedup_key = CONCAT(cr.sql_instance, N'|CHANGE|', cr.change_id)) k
     CROSS APPLY (SELECT severity = CASE cr.closed_outcome WHEN N'implemented' THEN N'Info' ELSE N'Warning' END,
                         word = CASE cr.closed_outcome WHEN N'implemented' THEN N'Done' WHEN N'failed' THEN N'Failed' ELSE N'Not done' END,
                         what = CONCAT(t.title, N': ' + NULLIF(cr.target_ref, N''))) w
-    CROSS APPLY (SELECT subject = LEFT(CONCAT(N'[', w.word, N'] ', cr.sql_instance, N': ', w.what), 400),
+    CROSS APPLY (SELECT subject = LEFT(CONCAT(N'[', w.word, N'] ', s.label, N': ', w.what), 400),
                         body = CONCAT(w.what, NCHAR(10), NCHAR(10),
                                       N'Result: ', w.word, N' at ', CONVERT(NVARCHAR (16), DATEADD(MINUTE, @offset, cr.closed_utc), 120), N' server time', NCHAR(10),
                                       N'Approved by: ' + REPLACE(REPLACE(a.approver, N'approver:', N''), N'magic-link', N'the emailed link') + NCHAR(10),

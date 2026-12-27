@@ -24,6 +24,7 @@ MERGE [adba].[config] AS tgt
 USING (VALUES
         -- key                              value            data_type  description                                                          is_secret_ref
         (N'node_role',                       N'standalone',   N'string', N'Role of this node: standalone | agent | central (ADR-003).',        0),
+        (N'server_label',                    N'',             N'string', N'Name for this server in messages. Empty uses its real name.',        0),
         (N'server_environment',              N'Development',  N'string', N'Logical environment label for this install.',                        0),
         (N'install_sqlwatch',                N'true',         N'bool',   N'Whether the embedded SQLWATCH subset is active (legacy InstallSQLWatch).', 0),
         (N'install_maintenance_solution',    N'true',         N'bool',   N'Install Ola Hallengren maintenance solution (legacy key).',          0),

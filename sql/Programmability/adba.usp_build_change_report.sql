@@ -80,7 +80,7 @@ BEGIN
     GROUP BY title, outcome ORDER BY CASE outcome WHEN N'implemented' THEN 1 ELSE 2 END, title;
 
     DECLARE @period NVARCHAR (60) = CONCAT(CONVERT(NVARCHAR (11), @first_day, 106), N' to ', CONVERT(NVARCHAR (11), @last_day, 106));
-    DECLARE @subject NVARCHAR (400) = CONCAT(@inst, N' change report: ', @done, N' done, ', @failed, N' failed, ', @period),
+    DECLARE @subject NVARCHAR (400) = CONCAT((SELECT label FROM adba.ufn_server_label(@inst)), N' change report: ', @done, N' done, ', @failed, N' failed, ', @period),
             @heading NVARCHAR (400) = CONCAT(N'Changes, ', @period),
             @intro NVARCHAR (1000) = CONCAT(@total, N' ended: ', @done, N' done, ', @failed, N' failed, ', @total - @done - @failed, N' denied, cancelled or expired. Times are server time.'),
             @items NVARCHAR (MAX) = (SELECT section, tone, title, detail, link FROM @line ORDER BY n FOR JSON PATH);

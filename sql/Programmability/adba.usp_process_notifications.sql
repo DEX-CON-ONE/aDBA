@@ -200,7 +200,7 @@ BEGIN
             -- first — leaking an earlier item's SUMMARY/CHECK/ACTION onto this one.
             DELETE FROM @subs;
             INSERT INTO @subs (tok, val) VALUES
-                (N'{{INSTANCE}}',  @q_instance),
+                (N'{{INSTANCE}}',  (SELECT label FROM adba.ufn_server_label(@q_instance))),
                 (N'{{SEVERITY}}',  @severity),
                 (N'{{CHECK}}',     ISNULL(@canon_ref, N'')),
                 (N'{{ACTION}}',    ISNULL(@display, ISNULL(@action_code, N''))),
