@@ -1,7 +1,7 @@
 -- =============================================================================
 -- adba.usp_set_remediation_mode — how much aDBA may do without a person (ADR-005).
 -- =============================================================================
---   detect_only          report problems, make no automatic change
+--   detect_only          report problems, make no automatic change; a person may still ask for one
 --   approval             every fix waits for a person
 --   auto_within_windows  the allowlisted fixes (action_catalog.auto_allowed) run on their own,
 --                        behind their guards and maintenance windows; the rest wait for a person
@@ -10,6 +10,7 @@
 -- It sets every allowlisted action, so a choice made for one action (adba.usp_set_action) starts
 -- again from the mode. An action outside the allowlist that someone set to SAFE_AUTO is turned
 -- down by the first two modes and never turned up.
+-- Requests aDBA made under the old mode and that the new one does not call for are withdrawn.
 -- =============================================================================
 CREATE PROCEDURE [adba].[usp_set_remediation_mode]
     @mode  NVARCHAR (30),
@@ -40,6 +41,8 @@ BEGIN
         INSERT INTO adba.config (config_key, config_value, data_type, description, modified_by)
         VALUES (N'remediation_mode', @mode, N'string',
                 N'How much aDBA may do without a person: detect_only | approval | auto_within_windows (adba.usp_set_remediation_mode).', @actor);
+
+    EXEC adba.usp_change_withdraw @actor = @actor;
 
     COMMIT TRANSACTION;
     EXEC sys.sp_set_session_context @key = N'adba_actor', @value = NULL;

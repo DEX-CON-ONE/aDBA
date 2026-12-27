@@ -19,6 +19,7 @@ CREATE PROCEDURE [adba].[usp_change_raise]
     @file_name     SYSNAME        = NULL,
     @new_size_mb   INT            = NULL,
     @backup_type   NVARCHAR (10)  = NULL,
+    @run_now       BIT            = 0,     -- 1 = run once approved, without waiting for a maintenance window
     @change_id     BIGINT         = NULL OUTPUT
 AS
 BEGIN
@@ -32,7 +33,9 @@ BEGIN
     IF @action_code IS NULL OR @action_code NOT IN (N'run_backup', N'run_checkdb', N'update_statistics', N'index_rebuild', N'grow_file')
         THROW 50100, 'That change cannot be requested here.', 1;
     IF NOT EXISTS (SELECT 1 FROM adba.action_catalog
-                   WHERE action_code = @action_code AND enabled = 1
+                   WHERE action_code = @action_code
+                     -- "Only watch" switches off what aDBA does by itself, not what a person asks for.
+                     AND (enabled = 1 OR (auto_allowed = 1 AND EXISTS (SELECT 1 FROM adba.config WHERE config_key = N'remediation_mode' AND config_value = N'detect_only')))
                      AND (available_mi = 1 OR CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 8))
         THROW 50100, 'That change is switched off or not available on this server.', 1;
     IF @reason IS NULL OR LEN(@reason) < 5
@@ -57,6 +60,7 @@ BEGIN
     IF @action_code <> N'index_rebuild' SET @index_name = NULL;
     IF @action_code <> N'grow_file' SELECT @file_name = NULL, @new_size_mb = NULL;
     IF @action_code <> N'run_backup' SET @backup_type = NULL;
+    SET @run_now = CASE WHEN @run_now = 1 AND EXISTS (SELECT 1 FROM adba.action_catalog WHERE action_code = @action_code AND requires_window = 1) THEN 1 END;
 
     -- sql_instance is VARCHAR (32) across the vendored tables; @@SERVERNAME is what the engine uses.
     DECLARE @instance VARCHAR (32) = @@SERVERNAME, @application_id INT, @summary NVARCHAR (1000),
@@ -71,7 +75,8 @@ BEGIN
 
     DECLARE @params NVARCHAR (MAX) =
         (SELECT database_name = @database_name, schema_name = @schema_name, object_name = @object_name, index_name = @index_name,
-                file_name = @file_name, new_size_mb = @new_size_mb, backup_type = @backup_type
+                file_name = @file_name, new_size_mb = @new_size_mb, backup_type = @backup_type,
+                run_now = @run_now
          FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
     SELECT @summary = CONCAT(N'Approval required: ', display_name, N' on ', @instance, N', requested by ', @requested_by)
     FROM adba.action_catalog WHERE action_code = @action_code;

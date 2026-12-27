@@ -17,6 +17,7 @@
 --         and a COPY_ONLY full does not start a chain. A normal full is taken first.
 --   A FULL is skipped when aDBA took one of the same database in the last hour. B1 and B2 can
 --   both be overdue on a new database, and the B2 action has then just taken the base full.
+--   A backup that a person asked for is always taken.
 --   MI    EngineEdition 8 allows only COPY_ONLY full backups TO URL; LOG is refused.
 --
 -- SAFETY:
@@ -74,6 +75,9 @@ BEGIN
           AND b.name = N'aDBA run_backup' AND b.type = 'D' AND ISNULL(b.is_damaged, 0) = 0
           AND b.backup_finish_date > DATEADD(HOUR, -1, GETDATE())
     )
+    AND NOT EXISTS (SELECT 1 FROM adba.change_request cr
+                    WHERE cr.action_code = N'run_backup' AND cr.state = N'implementing' AND cr.requested_by <> N'system'
+                      AND JSON_VALUE(cr.params, N'$.database_name') = @database_name)
     BEGIN
         SET @result = (SELECT action = N'run_backup', [database] = @database_name, backup_type = @backup_type,
                               skipped = N'aDBA took a full backup within the last hour'
@@ -151,8 +155,9 @@ BEGIN
     DECLARE @stem NVARCHAR (4000) =
         CONCAT(@dest, CASE WHEN @is_mi = 1 THEN N'/' ELSE N'\' END, @safe_name, N'_',
                REPLACE(CONVERT(NVARCHAR (30), SYSUTCDATETIME(), 126), N':', N'-'));
-    DECLARE @file NVARCHAR (4000);
+    DECLARE @file NVARCHAR (4000), @since DATETIME = DATEADD(SECOND, -1, GETDATE());
 
+    BEGIN TRY
     IF @is_mi = 1
     BEGIN
         SET @file = @stem + N'.bak';
@@ -178,5 +183,24 @@ BEGIN
                  + N' TO DISK = @f WITH CHECKSUM, INIT, NAME = N''aDBA run_backup'';';
         EXEC sys.sp_executesql @sql, N'@f nvarchar(4000)', @f = @file;
     END;
+    END TRY
+    BEGIN CATCH
+        -- A failed backup raises two errors and T-SQL sees only the last one, "BACKUP DATABASE is
+        -- terminating abnormally". The first, with the cause, is in the SQL Server error log.
+        DECLARE @cause NVARCHAR (1000) = NULL;
+        SET @msg = ERROR_MESSAGE();
+        IF XACT_STATE() <> -1
+        BEGIN TRY
+            CREATE TABLE #log (log_date DATETIME, process_info NVARCHAR (100), line NVARCHAR (MAX));
+            INSERT INTO #log EXEC sys.xp_readerrorlog 0, 1, @file, NULL, @since, NULL;
+            SELECT TOP (1) @cause = LEFT(line, 1000) FROM #log
+            ORDER BY CASE WHEN line LIKE N'%perating system error%' THEN 0 ELSE 1 END, log_date;
+        END TRY
+        BEGIN CATCH
+            SET @cause = NULL;    -- the login may not read the log: report what we have
+        END CATCH;
+        SET @msg = LEFT(CONCAT(N'run_backup: ', ISNULL(@cause + N' ', N''), @msg), 2000);
+        THROW 50026, @msg, 1;
+    END CATCH;
 END;
 GO

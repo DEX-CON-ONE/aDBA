@@ -209,10 +209,18 @@ BEGIN
         DECLARE @plan_handle   VARBINARY(64) =
             TRY_CONVERT(VARBINARY(64), JSON_VALUE(@exec, N'$.params.plan_handle'), 1);
 
-        DECLARE @template NVARCHAR (MAX), @tier NVARCHAR (16), @enabled BIT, @is_reversible BIT;
+        DECLARE @template NVARCHAR (MAX), @tier NVARCHAR (16), @enabled BIT, @is_reversible BIT, @skipped NVARCHAR (1000);
+        SELECT @template = NULL, @tier = NULL, @enabled = NULL, @is_reversible = NULL, @skipped = NULL;
         SELECT @template = script_template, @tier = tier, @enabled = enabled, @is_reversible = is_reversible
         FROM adba.action_catalog
         WHERE action_code = @action_code;
+        -- "Only watch" switches off what aDBA does by itself. What a person asked for, and a person
+        -- approved, still runs. adba.usp_change_raise applies the same rule.
+        IF @enabled = 0
+           AND EXISTS (SELECT 1 FROM adba.config WHERE config_key = N'remediation_mode' AND config_value = N'detect_only')
+           AND EXISTS (SELECT 1 FROM adba.change_request cr JOIN adba.action_catalog a ON a.action_code = cr.action_code AND a.auto_allowed = 1
+                       WHERE cr.change_id = @change_id AND cr.action_code = @action_code AND cr.requested_by <> N'system')
+            SET @enabled = 1;
 
         DECLARE @before NVARCHAR (MAX) = NULL, @after NVARCHAR (MAX) = NULL;
         DECLARE @exec_outcome NVARCHAR (16), @err NVARCHAR (MAX) = NULL, @final_status VARCHAR (50);
@@ -277,6 +285,8 @@ BEGIN
             -- that record post-state OUTPUT into @after_snapshot themselves).
             IF @after IS NULL
                 SET @after = CONCAT(N'{"completed_utc":"', CONVERT(NVARCHAR(30), SYSUTCDATETIME(), 127), N'"}');
+            -- An action that finds its work already done says so, and is not reported as done.
+            SET @skipped = CASE WHEN ISJSON(@after) = 1 THEN JSON_VALUE(@after, N'$.skipped') END;
             SET @exec_outcome = N'success';
             SET @final_status = 'OK';
         END TRY
@@ -299,9 +309,10 @@ BEGIN
              @window_id, @approval_id, @exec_outcome, @err, N'system', @started_utc, SYSUTCDATETIME(), @change_id);
 
         UPDATE adba.change_request
-        SET state = CASE WHEN @exec_outcome = N'success' THEN N'implemented' ELSE N'failed' END,
-            closed_outcome = CASE WHEN @exec_outcome = N'success' THEN N'implemented' ELSE N'failed' END,
-            implementation_audit_id = SCOPE_IDENTITY(), closed_by = N'system', closed_note = LEFT(@err, 1000),
+        SET state = CASE WHEN @skipped IS NOT NULL THEN N'cancelled' WHEN @exec_outcome = N'success' THEN N'implemented' ELSE N'failed' END,
+            closed_outcome = CASE WHEN @skipped IS NOT NULL THEN N'cancelled' WHEN @exec_outcome = N'success' THEN N'implemented' ELSE N'failed' END,
+            implementation_audit_id = SCOPE_IDENTITY(), closed_by = N'system',
+            closed_note = LEFT(COALESCE(@err, N'Not needed: ' + @skipped + N'.'), 1000),
             closed_utc = SYSUTCDATETIME(), modified_utc = SYSUTCDATETIME()
         WHERE change_id = @change_id AND state = N'implementing';
 
@@ -314,6 +325,7 @@ BEGIN
         SET @processed = @processed + 1;
     END;
 
+    IF @processed > 0 EXEC adba.usp_recheck_fixed;
     IF @lock >= 0 EXEC sys.sp_releaseapplock @Resource = N'adba.usp_remediation_worker', @LockOwner = N'Session';
     RETURN @processed;
 END;

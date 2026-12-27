@@ -97,21 +97,7 @@ BEGIN
     BEGIN
         EXEC adba.usp_approval_expire;
 
-        -- Only the worker fills completed_utc on a success; the dispatcher's own row leaves it NULL.
-        UPDATE mc
-            SET last_check_date = NULL
-        FROM dbo.sqlwatch_meta_check mc
-        LEFT JOIN dbo.sqlwatch_config_check cfg ON cfg.check_id = mc.check_id
-        JOIN adba.check_meta m
-            ON m.check_id = mc.check_id OR m.check_template_id = cfg.check_template_id
-        WHERE mc.sql_instance = @sql_instance
-          AND EXISTS (SELECT 1 FROM adba.remediation_audit ra
-                      WHERE ra.sql_instance = @sql_instance
-                        AND ra.action_code = m.action_code
-                        AND ra.outcome = N'success'
-                        AND ra.completed_utc > mc.last_check_date
-                        AND ( mc.base_object_name IS NULL
-                              OR ra.trigger_ref = CONCAT(N'chk:', m.canon_ref, N':', mc.base_object_name) ));
+        EXEC adba.usp_recheck_fixed;
     END;
 
     -- Is a server-wide maintenance window open, and how long until the next one opens?
@@ -293,6 +279,27 @@ BEGIN
                 WHERE wt.blocking_session_id IS NOT NULL
                   AND wt.blocking_session_id <> 0
                 ORDER BY wt.wait_duration_ms DESC, wt.blocking_session_id ASC;
+
+                -- Everyone held up, also behind other waiting sessions. For the person who decides:
+                -- the victim_count guard goes on counting only those directly behind the blocker.
+                IF @context IS NOT NULL
+                BEGIN
+                    DECLARE @waits TABLE (session_id INT NOT NULL, blocker INT NOT NULL);
+                    DECLARE @held TABLE (session_id INT NOT NULL PRIMARY KEY);
+                    DECLARE @head INT = CONVERT(INT, JSON_VALUE(@context, N'$.blocker_spid')), @held_up INT;
+                    DELETE FROM @waits;
+                    DELETE FROM @held;
+                    INSERT INTO @waits (session_id, blocker)
+                    SELECT DISTINCT session_id, blocking_session_id FROM sys.dm_os_waiting_tasks
+                    WHERE session_id IS NOT NULL AND blocking_session_id <> 0 AND blocking_session_id <> session_id;
+                    INSERT INTO @held (session_id) SELECT DISTINCT session_id FROM @waits WHERE blocker = @head;
+                    WHILE @@ROWCOUNT > 0
+                        INSERT INTO @held (session_id)
+                        SELECT DISTINCT w.session_id FROM @waits w JOIN @held h ON h.session_id = w.blocker
+                        WHERE w.session_id <> @head AND NOT EXISTS (SELECT 1 FROM @held x WHERE x.session_id = w.session_id);
+                    SET @held_up = (SELECT COUNT(*) FROM @held);
+                    IF @held_up > 0 SET @context = JSON_MODIFY(@context, N'$.sessions_held_up', @held_up);
+                END;
             END
 
             -- ---- E2: worst cached plan -> clear_single_plan -------------------
@@ -646,8 +653,9 @@ BEGIN
             ELSE IF @action_code = N'fix_config_drift'
             BEGIN
                 DECLARE @plan NVARCHAR (MAX) = NULL;
-                EXEC adba.usp_fix_config_drift @plan_only = 1, @before = @plan OUTPUT;
-                IF @plan <> N'[]' SET @context = N'{}';
+                EXEC adba.usp_fix_config_drift @plan_only = 1, @settings = @plan OUTPUT;
+                -- Shown to the person who decides, and the limit of what an approval may change.
+                IF @plan IS NOT NULL SET @context = (SELECT settings = JSON_QUERY(@plan) FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
             END
             ELSE IF @action_code = N'remove_crash_dumps'
             BEGIN

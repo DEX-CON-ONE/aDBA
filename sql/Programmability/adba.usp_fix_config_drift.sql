@@ -14,6 +14,10 @@
 --   @plan_only 1 = return the plan in @before / @after and change nothing.
 --   @before    JSON: every setting that differs, with its value now. This is the undo record.
 --   @after     JSON: the values it sets.
+--   @settings  JSON: both together, for the request a person decides about.
+--
+-- An approved change sets only what the request showed. A setting that has started to differ
+-- since then is left for the next request.
 --
 -- SAFETY: RECONFIGURE applies every pending server setting, not only ours. If someone else has
 -- left one pending, nothing is changed and the action fails with the setting's name.
@@ -25,7 +29,8 @@
 CREATE PROCEDURE [adba].[usp_fix_config_drift]
     @plan_only BIT            = 0,
     @before    NVARCHAR (MAX) = NULL OUTPUT,
-    @after     NVARCHAR (MAX) = NULL OUTPUT
+    @after     NVARCHAR (MAX) = NULL OUTPUT,
+    @settings  NVARCHAR (MAX) = NULL OUTPUT
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -57,6 +62,16 @@ BEGIN
                 ) s (setting, old_value, new_value)
     WHERE s.old_value IS NOT NULL AND d.state_desc = N'ONLINE' AND d.is_read_only = 0;
 
+    DECLARE @shown NVARCHAR (MAX) =
+        (SELECT TOP (1) JSON_QUERY(cr.context, N'$.settings') FROM adba.change_request cr
+         WHERE cr.action_code = N'fix_config_drift' AND cr.state = N'implementing' AND ISJSON(cr.context) = 1
+         ORDER BY cr.change_id DESC);
+    IF @plan_only = 0 AND @shown IS NOT NULL
+        DELETE c FROM @change c
+        WHERE NOT EXISTS (SELECT 1 FROM OPENJSON(@shown) WITH ([database] SYSNAME, setting NVARCHAR (60), new_value NVARCHAR (60)) s
+                          WHERE s.setting = c.setting AND s.new_value = c.new_value AND ISNULL(s.[database], N'') = ISNULL(c.database_name, N''));
+
+    SET @settings = (SELECT database_name AS [database], setting, old_value, new_value FROM @change ORDER BY id FOR JSON PATH);
     SET @before = (SELECT database_name AS [database], setting, old_value AS [value] FROM @change ORDER BY id FOR JSON PATH);
     SET @after  = (SELECT database_name AS [database], setting, new_value AS [value] FROM @change ORDER BY id FOR JSON PATH);
     SELECT @before = ISNULL(@before, N'[]'), @after = ISNULL(@after, N'[]');

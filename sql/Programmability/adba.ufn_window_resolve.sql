@@ -133,39 +133,48 @@ RETURN
           AND ( (ah.has_app_windows = 1 AND m.application_id = @application_id)
              OR (ah.has_app_windows = 0 AND m.application_id IS NULL) )
     ),
-    -- Candidate maintenance windows at the requested scope (whole table, not just now-
-    -- matching) for next-open computation.
-    scoped AS
-    (
-        SELECT w.window_id, w.days_of_week, w.start_time, w.active_from_date, w.active_to_date
-        FROM adba.maintenance_window w
-        CROSS JOIN app_has ah
-        WHERE w.enabled = 1
-          AND w.window_type = N'maintenance'
-          AND ( (ah.has_app_windows = 1 AND w.application_id = @application_id)
-             OR (ah.has_app_windows = 0 AND w.application_id IS NULL) )
-    ),
-    -- 0..63-day horizon tally for the next start instant.
+    -- Every maintenance window at the requested scope, and every blackout visible to it, day by day.
     days AS
     (
-        SELECT n = lo.n + hi.n
+        SELECT n = lo.n + hi.n - 1      -- from yesterday, whose overnight windows may still be open
         FROM (VALUES (0),(1),(2),(3),(4),(5),(6),(7)) lo(n)
-        CROSS JOIN (VALUES (0),(8),(16),(24),(32),(40),(48),(56)) hi(n)
+        CROSS JOIN (VALUES (0),(8),(16),(24),(32),(40),(48),(56),(64)) hi(n)
     ),
-    next_open AS
+    span AS
     (
-        SELECT next_open_local = MIN(c.start_dt)
-        FROM scoped s
+        SELECT w.window_type, x.start_dt,
+               end_dt = DATEADD(DAY, CASE WHEN w.start_time > w.end_time THEN 1 ELSE 0 END,
+                            CONVERT(DATETIME2(0), CONVERT(DATETIME, dd.day_date) + CONVERT(DATETIME, w.end_time)))
+        FROM adba.maintenance_window w
+        CROSS JOIN app_has ah
         CROSS JOIN days d
         CROSS JOIN t
         CROSS APPLY (SELECT day_date = DATEADD(DAY, d.n, t.today_date)) dd
         CROSS APPLY (SELECT start_dt = CONVERT(DATETIME2(0),
-                            CONVERT(DATETIME, dd.day_date) + CONVERT(DATETIME, s.start_time))) c
-        WHERE (s.days_of_week & POWER(2, DATEDIFF(DAY, '19000107', dd.day_date) % 7))
+                            CONVERT(DATETIME, dd.day_date) + CONVERT(DATETIME, w.start_time))) x
+        WHERE w.enabled = 1
+          AND ( ( w.window_type = N'maintenance'
+                  AND ( (ah.has_app_windows = 1 AND w.application_id = @application_id)
+                     OR (ah.has_app_windows = 0 AND w.application_id IS NULL) ) )
+             OR ( w.window_type = N'blackout'
+                  AND (w.application_id IS NULL OR w.application_id = @application_id) ) )
+          AND (w.days_of_week & POWER(2, DATEDIFF(DAY, '19000107', dd.day_date) % 7))
               = POWER(2, DATEDIFF(DAY, '19000107', dd.day_date) % 7)
-          AND (s.active_from_date IS NULL OR dd.day_date >= s.active_from_date)
-          AND (s.active_to_date   IS NULL OR dd.day_date <= s.active_to_date)
-          AND c.start_dt > @at_local
+          AND (w.active_from_date IS NULL OR dd.day_date >= w.active_from_date)
+          AND (w.active_to_date   IS NULL OR dd.day_date <= w.active_to_date)
+    ),
+    -- A window opens when it starts, or when a blackout over it ends. A start inside a blackout
+    -- opens nothing, so a time returned here is one at which fixes really can run.
+    next_open AS
+    (
+        SELECT TOP (1) next_open_local = c.at_dt
+        FROM (SELECT at_dt = s.start_dt FROM span s WHERE s.window_type = N'maintenance'
+              UNION ALL
+              SELECT s.end_dt FROM span s WHERE s.window_type = N'blackout') c
+        WHERE c.at_dt > @at_local
+          AND EXISTS (SELECT 1 FROM span m WHERE m.window_type = N'maintenance' AND c.at_dt >= m.start_dt AND c.at_dt < m.end_dt)
+          AND NOT EXISTS (SELECT 1 FROM span b WHERE b.window_type = N'blackout' AND c.at_dt >= b.start_dt AND c.at_dt < b.end_dt)
+        ORDER BY c.at_dt
     )
     SELECT
         is_open = CONVERT(BIT, CASE WHEN EXISTS (SELECT 1 FROM blackout) THEN 0
