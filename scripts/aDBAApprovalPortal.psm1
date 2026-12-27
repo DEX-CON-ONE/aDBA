@@ -463,7 +463,7 @@ button.plain { font-weight:400; font-size:13px; padding:4px 10px; } .nav button.
 .okmsg { background:var(--panel); border:1px solid var(--ok); border-left-width:6px; border-radius:8px; padding:10px 14px; margin:0 0 16px; }
 .finding { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:18px 22px; margin:0 0 14px; } .finding h3 { font-size:18px; margin:4px 0; } .finding p { margin:6px 0; }
 .finding .sev { margin-right:10px; } .muted { color:var(--muted); font-size:14px; }
-dl.kv { display:grid; grid-template-columns:max-content 1fr; gap:4px 18px; margin:12px 0; font-size:14px; } dl.kv dt { color:var(--muted); } dl.kv dd { margin:0; overflow-wrap:anywhere; }
+dl.kv { display:grid; grid-template-columns:max-content 1fr; gap:4px 18px; margin:12px 0; font-size:14px; } dl.kv dt { color:var(--muted); } dl.kv dd { margin:0; overflow-wrap:anywhere; } @media (max-width:560px) { dl.kv { grid-template-columns:1fr; gap:0; } dl.kv dd { margin-bottom:10px; } }
 pre { white-space:pre-wrap; overflow-wrap:anywhere; background:var(--faint); border-radius:6px; padding:8px 10px; margin:0; font:13px/1.45 Consolas,ui-monospace,monospace; max-height:220px; overflow:auto; }
 .forms { margin-top:14px; display:flex; gap:10px; flex-wrap:wrap; align-items:center; } form.inline { display:inline; }
 .whatnow { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px 20px; margin:14px 0; } .cancel { font-size:14px; }
