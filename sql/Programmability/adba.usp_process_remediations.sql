@@ -57,7 +57,8 @@
 --   must already be past half that age, or have been done outside a window (by hand, say), so an
 --   ordinary nightly window never does it twice and an evening backup does not leave a gap.
 --   Only where aDBA did the last one: a server with its own backup or CHECKDB job is left to it
---   until the check fails. Only while the action is SAFE_AUTO: nobody is asked to approve work
+--   until the check fails. A copy-only backup by someone else is a one-off, such as one before
+--   an upgrade, and does not count as such a job. Only while the action is SAFE_AUTO: nobody is asked to approve work
 --   on a healthy database.
 --
 -- A FAILED or put-off attempt is passed over for the look-back, so one database cannot hold up the rest.
@@ -462,7 +463,8 @@ BEGIN
                 OUTER APPLY
                 (
                     SELECT last_backup = MAX(b.backup_finish_date),
-                           last_own    = MAX(CASE WHEN b.name = N'aDBA run_backup' THEN b.backup_finish_date END)
+                           last_own    = MAX(CASE WHEN b.name = N'aDBA run_backup' THEN b.backup_finish_date END),
+                           last_theirs = MAX(CASE WHEN ISNULL(b.name, N'') <> N'aDBA run_backup' AND b.is_copy_only = 0 THEN b.backup_finish_date END)
                     FROM msdb.dbo.backupset b
                     WHERE b.database_name = d.name
                       AND b.type = CASE WHEN @backup_type = N'LOG' THEN 'L' ELSE 'D' END
@@ -471,7 +473,7 @@ BEGIN
                   AND ( bk.last_backup IS NULL
                         OR DATEDIFF(HOUR, bk.last_backup, GETDATE()) > @max_age_h
                         OR ( @backup_type = N'FULL' AND @window_open = 1 AND @run_ahead = 1
-                             AND bk.last_own = bk.last_backup
+                             AND bk.last_own > ISNULL(bk.last_theirs, '1900-01-01')
                              AND ( DATEDIFF(HOUR, bk.last_backup, GETDATE()) * 2 > @max_age_h
                                    OR EXISTS (SELECT 1 FROM adba.ufn_window_resolve(bk.last_backup, NULL, N'instance') w
                                               WHERE w.is_open = 0) )

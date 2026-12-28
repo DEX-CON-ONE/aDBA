@@ -271,6 +271,17 @@ WHERE database_name = N'aDBA_e2e_recent';
 EXEC #cycle; EXEC #cycle;
 SET @ok = IIF(dbo.e2e_backups(N'aDBA_e2e_recent', 'D') = 2, 1, 0);
 EXEC #expect @ok, N'an evening backup does not leave a gap before the next window';
+-- The same evening, but the last backup is a copy that somebody took by hand before an upgrade.
+DELETE FROM adba.remediation_audit WHERE action_code = N'run_backup';
+UPDATE msdb.dbo.backupset SET backup_start_date = DATEADD(HOUR, -1 - @evening, backup_start_date), backup_finish_date = DATEADD(HOUR, -1 - @evening, backup_finish_date)
+WHERE database_name = N'aDBA_e2e_recent';
+DECLARE @copy NVARCHAR (4000) = CONVERT(NVARCHAR (4000), SERVERPROPERTY('InstanceDefaultBackupPath')) + N'/aDBA_e2e_copy.bak';
+BACKUP DATABASE aDBA_e2e_recent TO DISK = @copy WITH INIT, COPY_ONLY;
+UPDATE msdb.dbo.backupset SET backup_start_date = DATEADD(HOUR, -@evening, backup_start_date), backup_finish_date = DATEADD(HOUR, -@evening, backup_finish_date)
+WHERE database_name = N'aDBA_e2e_recent' AND ISNULL(name, N'') <> N'aDBA run_backup';
+EXEC #cycle; EXEC #cycle;
+SET @ok = IIF(dbo.e2e_backups(N'aDBA_e2e_recent', 'D') = 4, 1, 0);
+EXEC #expect @ok, N'a copy-only backup by hand does not stop the nightly backup';
 ALTER DATABASE aDBA_e2e_theirs SET READ_ONLY;
 
 -- Asked for just before the window opens, and put off: it must run when the window opens.
