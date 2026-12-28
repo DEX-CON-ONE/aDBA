@@ -102,7 +102,8 @@ window closed and a night was missed. So while a window is open, a database that
 limit before the *next* window opens is dealt with now, if it is already past half the limit or was
 last done outside a window. This
 applies only where aDBA took the last one: a server with its own backup or CHECKDB job is left to it
-until the check fails. It also needs the action to be SAFE_AUTO. A
+until the check fails. A backup somebody takes by hand `WITH COPY_ONLY` does not count as such a job, so
+use that before an upgrade. It also needs the action to be SAFE_AUTO. A
 deferral recorded while no window was open stops holding a fix back once a window opens.
 
 **After a fix.** Its check is marked due, so the next cycle shows the result.
