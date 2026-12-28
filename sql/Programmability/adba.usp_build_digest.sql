@@ -120,7 +120,7 @@ BEGIN
           GROUP BY d.title, d.outcome) g
     ORDER BY CASE g.outcome WHEN N'implemented' THEN 1 ELSE 2 END, g.title;
     IF NOT EXISTS (SELECT 1 FROM @ended)
-        INSERT INTO @line (section, tone, title) VALUES (N'What aDBA did in the last 24 hours', N'none', N'No changes were needed');
+        INSERT INTO @line (section, tone, title) VALUES (N'What aDBA did in the last 24 hours', N'none', N'aDBA made no changes');
 
     -- 4. Work planned.
     INSERT INTO @line (section, tone, title, detail, link)
