@@ -118,7 +118,11 @@ so aDBA can send through Microsoft Graph with an app sign-in instead. Make the a
    step 4 does not narrow it.
 3. Open the same app under **Enterprise applications** and note its **Object ID**. It differs from the
    one under App registrations.
-4. In Exchange Online PowerShell, allow the app to send as that mailbox:
+4. In [Exchange Online PowerShell](https://learn.microsoft.com/en-us/powershell/exchange/connect-to-exchange-online-powershell),
+   allow the app to send as that mailbox. If `Get-OrganizationConfig | Format-List IsDehydrated` shows
+   `True`, Exchange refuses the second and third commands until you run
+   [`Enable-OrganizationCustomization`](https://learn.microsoft.com/en-us/powershell/module/exchange/enable-organizationcustomization).
+   That applies to the whole organisation and is run once. Continue when the value is `False`:
    ```powershell
    New-ServicePrincipal -AppId <application id> -ObjectId <object id from step 3> -DisplayName 'aDBA mail'
    New-ManagementScope -Name 'aDBA mailbox' -RecipientRestrictionFilter "PrimarySmtpAddress -eq 'adba@example.com'"

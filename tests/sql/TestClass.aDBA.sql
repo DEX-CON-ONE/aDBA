@@ -2309,6 +2309,7 @@ CREATE PROCEDURE [aDBATests].[test digest builds local health header on a quiet 
 AS
 BEGIN
     EXEC tSQLt.FakeTable @TableName = N'adba.outbound_message', @Identity = 1;
+    EXEC tSQLt.FakeTable @TableName = N'adba.change_request';
 
     DECLARE @local_inst VARCHAR(32) = CONVERT(VARCHAR(32), SERVERPROPERTY('ServerName'));
     DECLARE @today DATE = CONVERT(DATE, SYSUTCDATETIME());
@@ -2325,6 +2326,10 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM adba.outbound_message
                    WHERE sql_instance = @local_inst AND dedup_key LIKE N'%DIGEST%' AND body_md LIKE N'%Open problems:%')
         EXEC tSQLt.Fail 'the digest body must list the open problems.';
+    -- It says what aDBA did, not that nothing was needed: a needed change may not have run.
+    IF NOT EXISTS (SELECT 1 FROM adba.outbound_message
+                   WHERE sql_instance = @local_inst AND dedup_key LIKE N'%DIGEST%' AND body_md LIKE N'%aDBA made no changes%')
+        EXEC tSQLt.Fail 'a day without changes must say that aDBA made no changes.';
 END;
 GO
 
